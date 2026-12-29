@@ -7,8 +7,8 @@ import os
 from collections import defaultdict
 from pathlib import Path
 
-from . import parser
-from .extract import ACCEPT, DONE, HUMAN, PLANNED, PROPOSE, REJECT, extract, preview
+from . import organizer, parser
+from .extract import commit_tokens, extract, preview
 from .store import dumps, now
 
 
@@ -93,45 +93,24 @@ def batches(store, paths, replay=False):
     for group in groups.values():
         batch = []
         length = 0
-        human = proposal = None
+        # Carry bounded, session-local dialogue. The model decides whether the
+        # previous exchange contains a proposal, a delegation, or neither.
+        context = []
         for e, done in group:
             if not done:
                 if batch and length + len(e["quote"]) > 16000:
                     tasks.append(batch)
                     batch = []
                     length = 0
-                if (
-                    not batch
-                    and human
-                    and e["role"] != "human"
-                    and human["turn_id"]
-                    and human["turn_id"] == e["turn_id"]
-                ):
-                    batch.append(dict(human, context_only=True))
-                # An earlier suggestion can explain "yes" in the next import.
-                # It cannot produce a decision by itself or cross a session boundary.
-                if (
-                    proposal
-                    and (
-                        (
-                            e["role"] == "human"
-                            and any(
-                                matches(e["quote"])
-                                for matches in (ACCEPT, REJECT, HUMAN)
-                            )
-                        )
-                        or (e["role"] == "model" and DONE(e["quote"]))
+                if not batch:
+                    batch.extend(
+                        dict(message, context_only=True) for message in context
                     )
-                    and not any(item["id"] == proposal["id"] for item in batch)
-                ):
-                    batch.append(dict(proposal, context_only=True))
                 batch.append(e)
                 length += len(e["quote"])
-            if e["role"] == "human":
-                human = e
-                proposal = None
-            elif e["role"] == "model":
-                proposal = e if PROPOSE(e["quote"]) or PLANNED(e["quote"]) else None
+            if e["role"] in ("model", "human"):
+                context.append(e)
+                context = context[-3:]
         if batch:
             tasks.append(batch)
     return sorted(
@@ -184,6 +163,10 @@ def record(store, d, events, action):
         state["evidence"] = [k for k in d["evidence"] if events[k]["at"] <= t]
         if len(state["evidence"]) != len(d["evidence"]):
             quotes = [events[k]["quote"] for k in state["evidence"]]
+            tokens = commit_tokens(events[k] for k in state["evidence"])
+            state["commit_refs"] = [
+                ref for ref in d.get("commit_refs", []) if ref in tokens
+            ]
             if not any(state["reason"] in q for q in quotes):
                 state["reason"] = ""
             state["alternatives"] = [
@@ -210,24 +193,25 @@ def record(store, d, events, action):
         )
 
 
-def apply_batch(store, events, rows, existing, engine):
+def apply_batch(
+    store, events, rows, existing, engine, generation, *, eligible, replay, pending
+):
     db = store.db
     index = {e["id"]: e for d in existing for e in d["evidence"]}
     index.update({e["id"]: e for e in events})
+
     # Match stable source + title on an explicit replay. A corrected item stays locked.
-    previous = {(d["title"], e["id"]): d["id"] for d in existing for e in d["evidence"]}
+    def sources(d):
+        if d.get("source_id"):
+            return [d["source_id"]]
+        return [e["id"] for e in d["evidence"] if e["at"] == d["decided_at"]]
+
+    previous = {(d["title"], eid): d["id"] for d in existing for eid in sources(d)}
     counter = store.last_id()
     keys = {}
     allocated = {}
     for d in rows:
-        key = d.get("update_id") or next(
-            (
-                previous[d["title"], e]
-                for e in d["evidence"]
-                if (d["title"], e) in previous
-            ),
-            None,
-        )
+        key = d.get("update_id") or previous.get((d["title"], d.get("source_id")))
         signature = (d["title"], tuple(d["evidence"]))
         if not key and signature in allocated:
             key = allocated[signature]
@@ -240,6 +224,24 @@ def apply_batch(store, events, rows, existing, engine):
     count = 0
     with db:
         db.execute("begin immediate")
+        store.check_model(generation)
+        if replay:
+            # Include reviews saved while Codex was running. A shared authority
+            # or implementation event does not lock an unrelated decision.
+            locked = {
+                eid
+                for d in store.items(links=False)
+                if d.get("manual")
+                for eid in sources(d)
+            }
+            rows = [
+                d
+                for d in rows
+                if d.get("update_id") or d.get("source_id") not in locked
+            ]
+            valid = {d["id"] for d in existing} | {d["key"] for d in rows}
+            for d in rows:
+                d["relations"] = [r for r in d["relations"] if r["target"] in valid]
         for row in rows:
             d = row.copy()
             key = keys[d.pop("key")]
@@ -298,73 +300,98 @@ def apply_batch(store, events, rows, existing, engine):
             "insert or ignore into processed values(?,?)",
             [(e["id"], engine) for e in events if not e.get("context_only")],
         )
-    return count
+        if count:
+            scope = [
+                key
+                for key, data in db.execute("select id,data from decisions order by id")
+                if set(json.loads(data)["evidence"]) <= eligible
+            ]
+            pending = organizer.queue_in_transaction(store, scope, pending)
+    return count, pending
 
 
-def ingest(store, roots=None, preview_only=False, limit=None, replay=False):
+def ingest(
+    store, roots=None, preview_only=False, limit=None, replay=False, *, wait=False
+):
     with (store.folder / "import.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        engine = "codex" if preview_only else store.get("engine", "rules")
+        generation = store.model_generation
+        engine = "codex" if preview_only else store.engine
         paths, added = capture(store, roots)
-        eligible = (
-            {
-                row[0]
-                for row in store.db.execute(
-                    "select id from source_events where path in (select value from json_each(?))",
-                    (dumps(sorted(paths)),),
-                )
+        if engine == "off":
+            return {
+                "engine": "off",
+                "sessions": len(paths),
+                "new_events": added,
+                "processed": 0,
+                "changed": 0,
+                "agent": organizer.status(store),
             }
-            if engine == "codex"
-            else set()
-        )
+        eligible = {
+            row[0]
+            for row in store.db.execute(
+                """select e.id from source_events s join evidence e on e.id=s.id
+                    where s.path in (select value from json_each(?))
+                    and s.path=json_extract(e.data,'$.path')""",
+                (dumps(sorted(paths)),),
+            )
+        }
         sessions = len(paths)
         updated = processed = 0
-        for n, events in enumerate(batches(store, paths, replay)):
-            if limit is not None and n >= limit:
-                break
-            latest = events[-1]["at"]
-            prior = store.items(links=False)
-            existing = [
-                d
-                for d in prior
-                if (not latest or d["decided_at"] <= latest)
-                and (
-                    engine == "rules"
-                    or all(
-                        e["path"] in paths and e["id"] in eligible
-                        for e in d["evidence"]
+        pending = None
+        try:
+            for n, events in enumerate(batches(store, paths, replay)):
+                if limit is not None and n >= limit:
+                    break
+                latest = events[-1]["at"]
+                prior = store.items(links=False)
+                existing = [
+                    d
+                    for d in prior
+                    if (not latest or d["decided_at"] <= latest)
+                    and (
+                        all(
+                            e["path"] in paths and e["id"] in eligible
+                            for e in d["evidence"]
+                        )
                     )
-                )
-            ]
-            if engine == "codex":
-                # Limit previously known decision summaries in the model input.
+                ]
                 existing = existing[-200:]
-            if preview_only:
-                return {
-                    "engine": engine,
-                    "sessions": sessions,
-                    "new_events": added,
-                    "next_prompt": preview(events, existing),
-                }
-            if engine == "codex" and store.get("engine") != "codex":
-                raise RuntimeError("项目已停用模型提取，剩余批次未发送")
-            rows = list(extract(events, existing, use_model=engine == "codex"))
-            if replay:
-                # A model may paraphrase titles. Preserve human-reviewed records
-                # even if its new proposal uses a different title for the same source.
-                locked = {
-                    e["id"] for d in prior if d.get("manual") for e in d["evidence"]
-                }
-                rows = [d for d in rows if not locked.intersection(d["evidence"])]
-                valid = {d["id"] for d in existing} | {d["key"] for d in rows}
-                for d in rows:
-                    d["relations"] = [r for r in d["relations"] if r["target"] in valid]
-            updated += apply_batch(store, events, rows, prior, engine)
-            processed += sum(not e.get("context_only") for e in events)
+                if preview_only:
+                    return {
+                        "engine": engine,
+                        "sessions": sessions,
+                        "new_events": added,
+                        "next_prompt": preview(events, existing),
+                    }
+                store.check_model(generation)
+                rows = list(extract(events, existing))
+                store.check_model(generation)
+                changed, pending = apply_batch(
+                    store,
+                    events,
+                    rows,
+                    prior,
+                    engine,
+                    generation,
+                    eligible=eligible,
+                    replay=replay,
+                    pending=pending,
+                )
+                updated += changed
+                processed += sum(not e.get("context_only") for e in events)
+        finally:
+            if (
+                not preview_only
+                and store.engine == "codex"
+                and store.model_generation == generation
+            ) and (not roots or updated):
+                organizer.start(store, wait=wait)
         return {
             "engine": engine,
             "sessions": sessions,
             "new_events": added,
             "processed": processed,
             "changed": updated,
+            "agent": organizer.status(store),
         }

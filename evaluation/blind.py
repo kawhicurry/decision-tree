@@ -14,7 +14,7 @@ from pathlib import Path
 from dt import extract, parser
 
 DECISION_SCHEMA = 2
-ORIGINS = {"human", "delegated", "inferred", "autonomous"}
+ORIGINS = set(extract.ORIGINS)
 
 
 def encode(data):
@@ -74,6 +74,7 @@ def sample(args, seed):
 
 
 def predict(args):
+    require(args.model, "预测必须使用 --model 明确允许向 Codex 发送脱敏会话")
     run = args.run
     run.mkdir(parents=True, mode=0o700)
     seed = args.seed if args.seed is not None else secrets.randbits(64)
@@ -84,7 +85,7 @@ def predict(args):
         "max_bytes": args.max_bytes,
         "max_chars": args.max_chars,
         "exclude": args.exclude,
-        "engine": "codex" if args.model else "rules",
+        "engine": "codex",
         "python": sys.version.split()[0],
         "hashes": freeze(),
     }
@@ -95,8 +96,7 @@ def predict(args):
         {cid: digest(encode(events)) for cid, events in cases.items()},
     )
     predictions = {
-        cid: list(extract.extract(events, [], args.model))
-        for cid, events in cases.items()
+        cid: list(extract.extract(events, [])) for cid, events in cases.items()
     }
     for cid, rows in predictions.items():
         validate(rows, cases[cid])
@@ -284,7 +284,8 @@ def main():
     sampling.add_argument(
         "--model",
         action="store_true",
-        help="显式允许向 codex exec 发送抽中的脱敏会话，默认纯本地",
+        required=True,
+        help="显式允许向 codex exec 发送抽中的脱敏会话",
     )
     for name in ("seal-gold", "score"):
         commands.add_parser(name).add_argument("run", type=Path)

@@ -8,15 +8,10 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
+from .extract import commit_tokens
 from .parser import project_file
 
 WINDOW = 86400
-# A bare hash in conversation could equally identify a base or a rejected commit.
-_COMMITTED = re.compile(
-    r"(?:已(?:经)?提交(?:到|为)?|\bcommitted(?: as)?|提交哈希|commit(?: sha)?\s*[:：=])"
-    r"\s*[:：=]?\s*`?([a-f0-9]{7,64})\b",
-    re.IGNORECASE,
-)
 
 
 def git(root, *args):
@@ -144,17 +139,14 @@ def _verified(root, ref):
     return sha, set(raw.split("\0"))
 
 
-def _references(events):
-    for event in events:
-        quote = event.get("quote", "")
-        if event["role"] == "tool":
-            if event.get("sha"):
-                yield event["sha"]
-            for ref in re.findall(r"\b[0-9a-fA-F]{7,64}\b", quote):
-                if not any(ref in name for name in event.get("files", [])):
-                    yield ref
-        elif event["role"] in ("model", "human"):
-            yield from _COMMITTED.findall(quote)
+def _references(d):
+    # Only model-attributed exact spans or structured tool metadata.
+    if d.get("commit_refs"):
+        cited = commit_tokens(d["evidence"])
+        yield from (ref for ref in d["commit_refs"] if ref in cited)
+    for event in d["evidence"]:
+        if event["role"] == "tool" and event.get("sha"):
+            yield event["sha"]
 
 
 def file_links(d):
@@ -186,22 +178,34 @@ def enrich(root, items):
     }
     for d in items:
         d["file_links"] = file_links(d)
+        # A fresh lookup replaces automatic hints, including when the checkout
+        # disappeared, a path became private or the file list changed.
+        d["commits"] = [c for c in d["commits"] if c["strength"] == "explicit"]
         files = sorted(valid.intersection(d["files"]))
         if not files:
             continue
-        times = set()
+        # A later review and an unrelated patch are not evidence that this
+        # file changed around that time. Keep each path's time window separate.
+        times = defaultdict(set)
         for e in d["evidence"]:
-            if e.get("at"):
-                try:
-                    times.add(int(datetime.fromisoformat(e["at"]).timestamp()))
-                except (ValueError, OverflowError, OSError):
+            if not e.get("at") or not e.get("files"):
+                continue
+            try:
+                stamp = datetime.fromisoformat(e["at"])
+                if not stamp.tzinfo:
                     continue
+                ts = int(stamp.timestamp())
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue
+            for name in valid.intersection(e["files"]):
+                times[name].add(ts)
         observations.append((d, times, files))
-        if times:
-            paths.update(files)
+        paths.update(times)
     if not observations or not git(root, "rev-parse", "--show-toplevel"):
         return
-    all_times = [t for _, times, _ in observations for t in times]
+    all_times = [
+        t for _, times, _ in observations for stamps in times.values() for t in stamps
+    ]
     history = (
         _history(root, sorted(paths), min(all_times), max(all_times))
         if all_times
@@ -209,8 +213,8 @@ def enrich(root, items):
     )
     verified = {}
     for d, times, files in observations:
-        links = {c["sha"]: c for c in d["commits"] if c["strength"] == "explicit"}
-        for ref in _references(d["evidence"]):
+        links = {c["sha"]: c for c in d["commits"]}
+        for ref in _references(d):
             if ref not in verified:
                 verified[ref] = _verified(root, ref)
             sha, changed = verified[ref]
@@ -218,7 +222,7 @@ def enrich(root, items):
                 links.setdefault(sha, {"sha": sha, "strength": "direct"})
         for path in files:
             rows = history.get(path, [])
-            for t in sorted(times):
+            for t in sorted(times[path]):
                 start = bisect_left(rows, (t - WINDOW,))
                 end = bisect_left(rows, (t + WINDOW + 1,))
                 for _, sha in rows[start:end]:

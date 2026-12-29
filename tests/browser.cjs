@@ -9,6 +9,12 @@ const { pathToFileURL } = require("node:url");
 const { chromium } = require("playwright");
 
 const root = path.resolve(__dirname, "..");
+// Refuse to start if the synthetic CLI is missing or non-executable. Never
+// fall through to a developer's authenticated Codex installation.
+const bin = path.join(root, "tests", "bin");
+const stub = path.join(bin, "codex");
+assert.equal(fs.realpathSync(stub), stub);
+fs.accessSync(stub, fs.constants.X_OK);
 const folder = fs.realpathSync(
   fs.mkdtempSync(path.join(os.tmpdir(), "dt-browser-")),
 );
@@ -22,7 +28,12 @@ const images = process.env.DT_BROWSER_IMAGES || path.join(root, "outputs");
 const env = {
   // Never inherit tokens, Git settings or user data paths into demo commands.
   HOME: folder,
-  PATH: process.env.PATH,
+  PATH: [
+    bin,
+    ...process.env.PATH.split(path.delimiter).filter(
+      (dir) => dir && !fs.existsSync(path.join(dir, "codex")),
+    ),
+  ].join(path.delimiter),
   TMPDIR: folder,
   PYTHONNOUSERSITE: "1",
   PYTHONDONTWRITEBYTECODE: "1",
@@ -90,7 +101,7 @@ async function test() {
       ["-C", project, "rev-parse", "HEAD"],
       options,
     ).trim();
-    run("import", "--sessions", path.join(folder, "sessions"));
+    run("import", "--wait", "--sessions", path.join(folder, "sessions"));
     run("bind", "D003", sha);
     fs.mkdirSync(other);
     const logs = path.join(folder, "other-sessions");
@@ -120,8 +131,13 @@ async function test() {
       path.join(logs, "other.jsonl"),
       messages.map((m) => JSON.stringify(m)).join("\n") + "\n",
     );
-    execFileSync(dt, ["-p", other, "import", "--sessions", logs], options);
+    execFileSync(
+      dt,
+      ["-p", other, "import", "--wait", "--sessions", logs],
+      options,
+    );
     fs.mkdirSync(emptyProject);
+    execFileSync(dt, ["-p", emptyProject, "model", "off"], options);
     const [address, second, empty] = await Promise.all([
       serve(project),
       serve(other),
@@ -139,6 +155,8 @@ async function test() {
       const data = await response.json();
       assert.equal(data.project, path.basename(dir));
       assert.equal(data.decisions.length, n);
+      assert.ok(Number.isInteger(data.version));
+      assert.equal(data.agent.version, data.version);
       for (const d of data.decisions) {
         assert.ok(origins.includes(d.origin));
         assert.equal(d.status, "active");
@@ -164,7 +182,14 @@ async function test() {
     });
     page.setDefaultTimeout(6000);
     page.on("pageerror", (e) => errors.push(e.message));
+    let competingEdit = false;
     page.on("response", (r) => {
+      if (
+        competingEdit &&
+        r.status() === 409 &&
+        r.url() === second + "/api/tree"
+      )
+        return;
       if (r.status() >= 400 && r.url().includes("/api/"))
         errors.push(r.url() + " " + r.status());
     });
@@ -297,8 +322,159 @@ async function test() {
       await detail.waitFor({ state: "detached" });
       await page.setViewportSize({ width: 1500, height: 960 });
     }
+    async function checkReadOnly() {
+      assert.equal(
+        await page
+          .locator(".node-menu,.organizer,.new-directory,.actions")
+          .count(),
+        0,
+      );
+    }
+    async function checkDirectory() {
+      const read = async () => (await fetch(second + "/api/data")).json();
+      const original = await read();
+      const originalDecisions = original.decisions;
+      const edit = page.locator(".directory-dialog");
+      const menu = (id) =>
+        page.getByLabel("调整目录 " + id, { exact: true }).click();
+      const choose = (action) =>
+        edit
+          .locator(".directory-choices")
+          .getByText(action, { exact: true })
+          .click();
+      const parent = edit.locator("select[name=parent]");
+      const submit = edit.locator("button[type=submit]");
+      const save = async (expected) => {
+        const updated = page.waitForResponse(
+          (r) => r.url() === second + "/api/data",
+        );
+        const response = page.waitForResponse(
+          (r) => r.url() === second + "/api/tree",
+        );
+        await submit.click();
+        const post = await response;
+        assert.ok(post.ok(), "Directory operation failed: " + expected);
+        const body = post.request().postDataJSON();
+        assert.equal(body.operations.length, 1);
+        assert.equal(body.operations[0].op, expected);
+        assert.ok(Number.isInteger(body.version));
+        const data = await (await updated).json();
+        assert.ok(data.version > body.version);
+        assert.deepEqual(data.decisions, originalDecisions);
+        await edit.waitFor({ state: "detached" });
+        await page
+          .locator('[data-tree-version="' + data.version + '"]')
+          .waitFor();
+        return data.tree;
+      };
+      await tree.getByRole("button", { name: "新建目录" }).click();
+      await edit.getByLabel("目录名称").fill("发布管理");
+      const first = (await save("mkdir")).find(
+        (row) => row.label === "发布管理",
+      );
+      assert.equal(first.parent, "root");
+      const id = first.id;
+      await menu(id);
+      await edit.getByLabel("目录名称").fill("客户端");
+      await save("rename");
+      await tree.getByText("客户端/", { exact: true }).waitFor();
+      await menu(id);
+      await choose("移动");
+      await parent.selectOption("D001");
+      assert.equal(
+        (await save("move")).find((row) => row.id === id).parent,
+        "D001",
+      );
+      await menu("D002");
+      await parent.selectOption(id);
+      const moved = (await save("move")).find((row) => row.id === "D002");
+      assert.equal(moved.parent, id);
+      assert.equal(moved.locked, true);
+      await menu("D001");
+      for (const invalid of ["D001", id, "D002"])
+        assert.equal(
+          await parent.locator('option[value="' + invalid + '"]').count(),
+          0,
+        );
+      await edit.getByText("取消").click();
+      await menu(id);
+      await choose("删除空目录");
+      assert.ok(await submit.isDisabled());
+      await edit.getByText("取消").click();
+      await menu("D002");
+      await choose("解除手动锁");
+      assert.equal(
+        (await save("unlock")).find((row) => row.id === "D002").locked,
+        false,
+      );
+      await menu("D002");
+      await parent.selectOption("D001");
+      assert.equal(
+        (await save("move")).find((row) => row.id === "D002").parent,
+        "D001",
+      );
+      await menu(id);
+      await choose("删除空目录");
+      assert.ok(!(await save("rmdir")).some((row) => row.id === id));
+      await tree.getByText("撤销", { exact: true }).click();
+      assert.ok((await save("undo")).some((row) => row.id === id));
+      await tree.getByText("客户端/", { exact: true }).waitFor();
+      await screenshot("directory");
+      const started = page.waitForResponse(
+        (r) => r.url() === second + "/api/organize",
+      );
+      const status = page.waitForResponse(
+        (r) => r.url() === second + "/api/agent",
+      );
+      const refreshed = page.waitForResponse(
+        (r) => r.url() === second + "/api/data",
+      );
+      await tree.getByText("立即整理").click();
+      assert.ok((await started).ok());
+      assert.ok((await status).ok());
+      await refreshed;
+      await tree.locator('.agent-label[data-state="idle"]').waitFor();
+      const result = await read();
+      assert.deepEqual(result.decisions, originalDecisions);
+      assert.equal(result.tree.find((row) => row.id === "D002").parent, "D001");
+      // Another client edits after the dialog opens. Never resubmit a stale
+      // operation against the newer version without an explicit user action.
+      await menu(id);
+      await edit.getByLabel("目录名称").fill("本地未提交");
+      await page.route(
+        second + "/api/tree",
+        async (route) => {
+          const { version } = route.request().postDataJSON();
+          const changed = await fetch(second + "/api/tree", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              version,
+              operations: [{ op: "rename", id, label: "并发更改" }],
+            }),
+          });
+          assert.ok(changed.ok);
+          await route.continue();
+        },
+        { times: 1 },
+      );
+      competingEdit = true;
+      const conflict = page.waitForResponse(
+        (r) => r.url() === second + "/api/tree",
+      );
+      await submit.click();
+      assert.equal((await conflict).status(), 409);
+      competingEdit = false;
+      await edit.getByText(/目录已更新/).waitFor();
+      assert.ok(await submit.isDisabled());
+      await edit.getByText("取消").click();
+      await tree.getByText("并发更改/", { exact: true }).waitFor();
+    }
     await page.goto(empty);
     await checkEmpty();
+    await tree.getByText("dt model on").waitFor();
+    assert.equal(await tree.getByText("立即整理").count(), 0);
+    assert.equal(await tree.getByText("新建目录").isEnabled(), true);
     await nav("决策统计");
     await page.getByText("来源分布 · 0").waitFor();
     assert.deepEqual(await page.locator(".metrics b").allTextContents(), [
@@ -335,7 +511,11 @@ async function test() {
         },
       }) + "\n",
     );
-    execFileSync(dt, ["-p", other, "import", "--sessions", logs], options);
+    execFileSync(
+      dt,
+      ["-p", other, "import", "--wait", "--sessions", logs],
+      options,
+    );
     await page.getByRole("searchbox").fill("全文检索");
     await page.getByRole("searchbox").press("Enter");
     await node("D002").waitFor();
@@ -343,6 +523,7 @@ async function test() {
     await page.getByText("重置", { exact: true }).click();
     await waitCount(2);
     await checkTree(2);
+    await checkDirectory();
 
     await page.goto(address);
     await waitCount(6);
@@ -386,6 +567,7 @@ async function test() {
     await waitCount(2);
     assert.equal(await entry("D003").count(), 0);
     await entry("D001").first().click();
+    await checkReadOnly();
     const historical = detail.locator(".quote").first();
     await historical.getByText("查看原文与定位").click();
     const pastResponse = page.waitForResponse((r) =>
@@ -403,6 +585,10 @@ async function test() {
       past.every((e) => Date.parse(e.at) <= Date.parse("2026-02-20T08:01:00Z")),
     );
 
+    await entry("D002").first().click();
+    await detail.locator("button.link").filter({ hasText: "D001" }).click();
+    await tree.locator(".tree-root").waitFor();
+    await checkReadOnly();
     await nav("代码溯源");
     const search = page.getByRole("searchbox");
     await search.fill("src/db.py:2");
@@ -510,11 +696,25 @@ async function test() {
       ["-p", emptyProject, "export", "html", "-o", emptyFile],
       options,
     );
+    const directoryFile = path.join(folder, "directory.html");
+    execFileSync(
+      dt,
+      ["-p", other, "export", "html", "-o", directoryFile],
+      options,
+    );
+    assert.ok(!fs.readFileSync(directoryFile, "utf8").includes("并发更改"));
     await page.context().setOffline(true);
+    await page.goto(pathToFileURL(directoryFile).href);
+    await tree
+      .locator(".tree-folder strong")
+      .filter({ hasText: /目录 F/ })
+      .waitFor();
+    await checkReadOnly();
     await page.goto(pathToFileURL(emptyFile).href);
     await checkEmpty();
     await page.goto(pathToFileURL(file).href);
     await page.getByText("离线快照").waitFor();
+    await checkReadOnly();
     await checkMobile();
     await checkSearch();
     await checkTree(6);
@@ -542,7 +742,7 @@ async function test() {
     console.log(
       "PASS",
       browser.version(),
-      "project isolation, empty tree, mobile, filtered ancestors, tree, provenance, timeline, blame, filters, review, stats, offline",
+      "project isolation, directory operations, agent, empty tree, mobile, filtered ancestors, tree, provenance, timeline, blame, filters, review, stats, offline",
     );
   } catch (err) {
     if (page) await screenshot("failure").catch(() => {});

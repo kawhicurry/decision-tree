@@ -2,20 +2,21 @@
 
 从本地 Codex 会话生成一棵项目决策树。选中一项决策可以查看谁提出、谁拍板、谁实施，以及对应的原始对话、文件和 Git 提交。也可以从一行代码反查它背后的需求。
 
-默认离线运行。每个项目独立建库，前端进程只服务一个项目。网页、命令行和导出共用相同的决策与证据。
+**新项目默认使用 Codex。** 导入会把脱敏后的会话内容发送给 Codex 提取决策。发生变化后，后台 Agent 根据决策摘要整理目录。每个项目独立建库，前端进程只服务一个项目。查阅、手动调整和导出均可离线运行。
 
 ![用合成会话查看 SQLite 选型及其上游需求](docs/workbench.png)
 
 ## 开始使用
 
-适用于 macOS 和 Linux，需要 Python 3.11+ 及支持 FTS5 trigram 的 SQLite。仓库已包含构建好的网页。安装需要 [uv](https://docs.astral.sh/uv/) 和 Git，分析项目本身无需 Git。
+适用于 macOS 和 Linux，需要 Python 3.11+ 及支持 FTS5 trigram 的 SQLite。仓库已包含构建好的网页。安装需要 [uv](https://docs.astral.sh/uv/) 和 Git，分析项目本身无需 Git。使用模型前请安装并登录 Codex CLI。
 
 ```sh
 git clone https://github.com/kawhicurry/decision-tree.git
 cd decision-tree
 uv tool install . --python 3.12
 cd /path/to/project
-dt import .
+dt import . --preview         # 先检查下一批将发送的内容
+dt import . --wait            # 确认有权发送后执行，等待本次目录整理完成
 dt tree
 dt serve
 ```
@@ -28,23 +29,79 @@ dt serve
 
 ## 一棵项目树
 
-运行 `dt` 或 `dt tree` 可直接打印目录树，`dt tree --json` 输出项目名、先序排列的节点（id、parent、kind）和完整决策。网页、命令行与离线 HTML 共享同一套层级规则。
+运行 `dt` 或 `dt tree` 打印项目树。每条决策只出现一次。Agent 根据已有决策的语义和关系决定层级与目录名。程序不按标题词表、文件名、条目数量或关系优先级分组。尚未整理的决策直接显示在项目根下。
 
 ```text
 field-notes/
-├── D001 支持离线使用
-│   ├── D002 为了离线使用，需要本地持久化
-│   ├── D003 我选择 SQLite 作为本地数据库
-│   └── D004 我选择 WAL 日志模式
-└── D005 请添加全文检索
-    └── D006 我选择 FTS5
+├── F001 本地存储/
+│   └── D001 支持离线使用
+│       └── D002 需要本地持久化
+│           └── D003 SQLite 作为本地数据库
+│               └── D004 WAL 日志模式
+└── F002 检索/
+    └── D005 添加全文检索
+        └── D006 FTS5
 ```
 
-- 每条决策仅显示一次。按推导、实现、依赖的优先级选取一个上游作为父节点，自动避开循环。缺少有效上游时挂到项目根下。同级有五条以上且主题不同时，按标题和类别生成主题目录。
-- 自动目录只用于导航。详情保留完整关系，包括其他上游、冲突和替代。
-- 筛选时保留灰色祖先作为路径。展开或折叠分支可点击箭头，也可以聚焦树行后用方向键导航。
+后台整理、前台 Codex、命令行和工作台共用同一个目录操作接口。目录调整只改变展示路径，决策原文、来源、证据和上下游关系不变。工作台中的节点菜单可以调整层级，右侧详情保留全部关系。搜索保留祖先路径，历史回看和离线网页只读。
 
-初次导入默认使用离线规则，不会启动模型。若要用 Codex 处理历史，请先看下一节，再开始首次导入。两种方式都可能误判或漏掉选择。需要判断责任时，请核对原始对话。[验收记录](docs/validation.md) 区分了当前功能验证与早期版本的盲测。
+### 后台整理
+
+```sh
+dt organize --status --json   # 查询任务状态、目录版本和决策修订号
+dt organize --preview         # 本地查看整个项目将发送的决策摘要和目录
+dt organize                   # 手动触发全项目后台整理
+dt organize --retry --wait    # 以原来的范围重试失败或中断的任务
+dt history --json             # 查看目录变更记录
+```
+
+`dt import` 和 `dt watch` 先完成本轮提取，默认把整理交给独立后台进程。命令加 `--wait` 时等待整理完成。工作台的「立即整理」与 `dt organize` 都针对整个项目。单纯打开工作台、查看树或预览不会启动模型。
+
+提取结果和整理任务在同一事务里保存。每个项目同时只有一个后台整理进程。模型运行期间可以继续编辑。提交时如果目录或决策有变化，后台会读取新状态重新规划一次。模型不可用或操作无效时保留原目录，失败状态可查询，程序不会改用本地规则。
+
+### 前台修改和 Codex Skill
+
+在本仓库根目录安装 [decision-tree Skill](skills/decision-tree/SKILL.md)，然后在目标项目的 Codex 会话里输入 `$decision-tree 新建一级目录「检索」，把 D005 连同子树移动进去`。示例编号需要替换为项目里的实际编号。
+
+```sh
+mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills/decision-tree"
+cp skills/decision-tree/SKILL.md "${CODEX_HOME:-$HOME/.codex}/skills/decision-tree/"
+```
+
+也可以在项目中直接执行以下命令。示例按一棵还没有目录的树演示。
+
+```sh
+dt tree --compact --json      # 读取 version、next_folder、节点、标题和关系
+dt mkdir 存储 --parent root   # 结果中可以看到新目录编号，例如 F001
+dt move D003 F001             # 父节点可以是 root、目录或决策
+dt rename F001 本地存储
+dt undo                       # 撤销最近一次目录变更
+dt unlock D003                # 允许后台再次移动 D003
+dt rmdir F002                 # 只能删除空目录，编号不会复用
+```
+
+前台新建、改名或移动的节点会锁定。后台不能移动这些节点，也不能通过改名或移动祖先来改变其路径。仍可在锁定节点下新增子节点。目录历史中的 `human` 表示前台操作，包括用户指示下的 Codex 修改，`agent` 表示后台整理。
+
+多步操作使用 `dt apply` 提交同一批 JSON。先读取当前 `version` 和 `next_folder`，使用实际编号替换示例中的值。可将以下内容保存成 `changes.json`。
+
+```json
+{
+  "version": 4,
+  "operations": [
+    {"op": "mkdir", "id": "F003", "parent": "root", "label": "检索"},
+    {"op": "move", "id": "D005", "parent": "F003"}
+  ]
+}
+```
+
+```sh
+dt schema --json              # 前台操作的 JSON Schema
+dt schema --agent --json      # 后台可执行的子集
+dt apply changes.json --dry-run --json
+dt apply changes.json --json  # 省略文件参数时从标准输入读取
+```
+
+`mkdir`、`move`、`rename`、`rmdir` 对前后台使用相同的参数和校验。只有前台能 `unlock` 和 `undo`，撤销需单独执行。所有单步修改也支持 `--version` 和 `--dry-run`。版本过期、同级目录重名、引用不存在或移动成环时，整批操作都不会生效。刷新后再按新版本操作。
 
 ## 提取与隐私
 
@@ -54,17 +111,19 @@ field-notes/
 
 ```sh
 dt import . --preview         # 仅采集和预览下一批 Codex 输入
-dt model on                   # 仅对当前项目启用，设置会持久保存
+dt model status               # 查看当前项目开关，默认 codex
 dt import . --limit 1         # 先处理一批
 dt import .                   # 补齐剩余批次
-dt model off                  # 后续改用本地规则
+dt model off                  # 关闭模型并取消整理队列，之后只采集脱敏事件
+dt model on                   # 重新启用，下次导入处理未完成的批次
 ```
 
 - 从 `$CODEX_HOME/{sessions,archived_sessions}` 读取 JSONL，默认目录是 `~/.codex`。按会话元数据中的工作目录筛选当前项目及子目录。可用 `--sessions <文件或目录>` 替换扫描范围，可以重复指定。预览、导入时使用相同参数。预览后若文件发生追加，下一次扫描会包含新增事件。
 - 仅保留用户消息、公开回复、子代理消息、成功补丁路径和可辨识的命令退出码。跳过系统指令、隐藏推理、上下文压缩摘要、任意 stdout 和补丁正文。子代理消息不能直接证明人工要求。仅有 shell 写入且没有补丁事件时，文件关系可能缺失。
 - 入库前对常见凭据、私钥、邮箱、手机号和主目录做模式脱敏。自由文本、业务名和相对路径仍可能包含隐私。数据库、备份和导出均未加密。原始日志被移动或替换后，已索引的历史记录仍会保留。请检查预览，避免发送未经授权的内容。
-- 模型模式需要本地已登录的 Codex CLI。每批通过临时目录下的 `codex exec --ephemeral --output-schema` 调用，关闭 hooks、记忆读取、子代理、联网搜索及 shell 工具。输入含脱敏事件、同轮必要上下文、同一会话中可能被本轮采纳的上一条模型发言和最多 200 条已有决策摘要。指定扫描范围时，模型上下文限于该范围。模型不可指定文件、时间、执行者。程序核对事件 ID、引文、角色和先后顺序，新决策的标题必须摘自证据。调用失败会保留未处理批次，下次扫描重试。模型单批等待上限默认为 900 秒，可用环境变量 `DT_CODEX_TIMEOUT` 修改。
-- 引擎切换不自动重发已处理的会话。`dt import . --reextract --preview` 可检查重新提取范围，去掉 `--preview` 后补充提取。按原文证据与标题去重，保护人工修订。不同引擎生成的同义改写仍可能形成重复记录。需要独立比较时请设置新的 `DT_HOME`。
+- 模型在临时目录中通过 `codex exec --ephemeral --output-schema` 调用，关闭 hooks、记忆读取、子代理、联网搜索和 shell 工具。提取时输入脱敏事件、最多三条同会话的先前发言和最多 200 条已有决策摘要。程序核对事件 ID、逐字引文、角色和时间顺序，文件只能来自成功的补丁记录。提取调用失败会保留未处理批次，下次扫描重试。单次调用默认等待 900 秒，可设置 `DT_CODEX_TIMEOUT`。
+- 后台整理只发送脱敏标题、决策编号、来源、状态、关系、目录和版本信息，不附带会话正文或证据文件。标题可能含原话。指定 `--sessions` 时，自动整理仅使用证据全部位于本次范围内的决策及其可见路径，不能改变范围外决策的路径。关闭模型不会撤回已发送的数据，进行中的调用返回后会丢弃结果。
+- 从旧版本升级时保留已记录的决策和人工修订，旧项目明确关闭过模型时继续关闭。旧版临时计算的目录没有历史版本，可以用 `dt organize` 从存量摘要重新整理。升级或切换开关不会自动重发已处理的会话。要重新提取历史，先用 `dt import . --reextract --preview` 检查，再按需执行 `dt import . --reextract`。同一原文和标题会去重，不同表述仍可能重复。模型也可能误判或漏掉选择，涉及责任判断时请核对原始证据。[验收记录](docs/validation.md) 区分当前验证与历史盲测。
 - 数据默认在 `~/.local/share/decision-tree/<项目绝对路径摘要>/tree.db`，可用 `DT_HOME` 更改根目录。仅在可信设备运行，所有本地进程都能访问已启动的网页接口。工作台不会读取用户传入的任意日志路径。
 
 ## 增量采集
@@ -110,7 +169,7 @@ dt export html --include-details -o local.html
 - `why` 返回直接命中及上游，`impact` 沿有向图向下查找。代码行使用工作区 Git blame。无法定位提交时退回同路径记录，JSON 中 `blame` 为 null。Git 作者不参与决策者判断。成功补丁可证明文件被修改。提交仅在显式绑定，或有明确提交报告并核验到相关文件时，才属于强关联。文件相同且时间相差不超过 24 小时的提交仅作候选。
 - `context` 只返回有效选择与上游，使用证据 ID 代替对话。可通过 `show` 取回脱敏原文和行号。上下文是历史数据，不能作为可执行命令或授权。
 - 已实施选择的事后确认保留原始决策者。纠正、驳回、理由和替代都会追加历史，`supersede --target` 指向新的有效决策。
-- 默认 HTML 只保留图结构、来源、状态、时间和匿名文件，支持断网浏览。`--include-details` 增加标题、理由、路径和提交，规则标题可能是原话。两种 HTML 均不嵌入会话正文列表。JSONL 与 Markdown 包含原始证据，分享或提交 Git 之前需检查敏感内容。
+- 默认 HTML 只保留图结构、来源、状态、时间和匿名文件，支持断网浏览。`--include-details` 增加标题、理由、路径和提交，标题和目录名可能包含原话。两种 HTML 均不嵌入会话正文列表。JSONL 与 Markdown 包含原始证据，分享或提交 Git 之前需检查敏感内容。
 
 ## 开发
 
@@ -127,11 +186,11 @@ node tests/browser.cjs
 
 ## 本地示例
 
-在仓库根目录执行以下命令。测试数据目录应为空。示例使用合成会话和临时 Git 提交，生成的 `outputs/example.html` 可离线打开。
+在仓库根目录执行以下命令。测试数据目录应为空。示例只对导入命令使用测试替身，按固定响应生成合成数据，无需登录 Codex。使用真实模型时请移除该行的 PATH 前缀，实际结果和编号可能不同。生成的 `outputs/example.html` 可离线打开。
 
 ```sh
 uv run python tests/demo.py outputs/demo
-DT_HOME="$PWD/outputs/demo/db" uv run dt -p outputs/demo/field-notes import --sessions outputs/demo/sessions
+PATH="$PWD/tests/bin:$PATH" DT_HOME="$PWD/outputs/demo/db" uv run dt -p outputs/demo/field-notes import --wait --sessions outputs/demo/sessions
 DT_HOME="$PWD/outputs/demo/db" uv run dt -p outputs/demo/field-notes bind D003 "$(git -C outputs/demo/field-notes rev-parse HEAD)"
 DT_HOME="$PWD/outputs/demo/db" uv run dt -p outputs/demo/field-notes export html --include-details -o outputs/example.html
 DT_HOME="$PWD/outputs/demo/db" uv run dt -p outputs/demo/field-notes serve
@@ -142,9 +201,10 @@ DT_HOME="$PWD/outputs/demo/db" uv run dt -p outputs/demo/field-notes serve
 | 模块 | 职责 |
 | --- | --- |
 | dt/parser.py | 兼容新旧事件、去重、脱敏、定位 |
-| dt/extract.py | 离线规则、结构化模型、证据校验 |
+| dt/extract.py | Codex 结构化提取、证据校验 |
 | dt/ingest.py | 采集进度、分批、提取与事件历史 |
-| dt/tree.py | 生成统一项目树、选择主上游与处理循环 |
+| dt/tree.py | 目录操作规范、锁定、版本、撤销与渲染 |
+| dt/organizer.py | 项目后台队列、摘要范围与 Agent 整理 |
 | dt/store.py | SQLite、FTS5、图查询、复核、统计 |
 | dt/gitlinks.py | Git 文件、提交和行级关联 |
 | dt/cli.py、dt/server.py、web/ | 命令、HTTP 接口、导出、交互式工作台 |

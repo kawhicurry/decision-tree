@@ -1,13 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 
+import { DirectoryDialog, Organizer } from "./Directory.jsx";
+
 // Filter the complete project outline, retaining the path to every match.
-function outline(tree, hits, closed) {
+function outline(tree, hits, closed, filtered) {
   const sizes = new Map(),
     last = new Map();
   for (let i = tree.length - 1; i >= 0; --i) {
     const { id, parent } = tree[i];
     const count = (sizes.get(id) || 0) + Number(hits.has(id));
-    if (!count && tree[i].kind !== "project") continue;
+    if (!count && tree[i].kind !== "project" && filtered) continue;
     sizes.set(id, count);
     sizes.set(parent, (sizes.get(parent) || 0) + count);
     if (!last.has(parent)) last.set(parent, id);
@@ -20,7 +22,13 @@ function outline(tree, hits, closed) {
     const tail = last.get(parent) === id;
     const prefix = prefixes.get(parent);
     const count = sizes.get(id) - Number(hits.has(id));
-    visible.push({ ...row, count, indent: prefix, tail });
+    visible.push({
+      ...row,
+      count,
+      hasChildren: last.has(id),
+      indent: prefix,
+      tail,
+    });
     if (!closed.has(id))
       prefixes.set(id, prefix + (parent ? (tail ? "    " : "│   ") : ""));
   }
@@ -29,6 +37,10 @@ function outline(tree, hits, closed) {
 
 export function Tree({
   tree,
+  filtered,
+  version,
+  apply,
+  organizer,
   empty,
   all,
   items,
@@ -38,11 +50,20 @@ export function Tree({
   origins,
   name,
 }) {
+  const [edit, setEdit] = useState(null);
+  const editable = !!apply;
   const [closed, setClosed] = useState(new Set());
   const pane = useRef();
   const index = useMemo(() => new Map(all.map((d) => [d.id, d])), [all]);
   const hits = useMemo(() => new Set(items.map((d) => d.id)), [items]);
-  const rows = useMemo(() => outline(tree, hits, closed), [tree, hits, closed]);
+  const rows = useMemo(
+    () => outline(tree, hits, closed, filtered),
+    [tree, hits, closed, filtered],
+  );
+  const collapsible = rows.some((row) => row.hasChildren);
+  function begin(initial, node) {
+    setEdit({ node, initial, version });
+  }
   const parents = useMemo(
     () => new Map(tree.map((r) => [r.id, r.parent])),
     [tree],
@@ -63,7 +84,7 @@ export function Tree({
     return () => cancelAnimationFrame(frame);
   }, [selected, parents]);
   function toggle(id) {
-    if (empty) return;
+    if (!collapsible) return;
     const next = new Set(closed);
     if (next.has(id)) next.delete(id);
     else next.add(id);
@@ -91,26 +112,41 @@ export function Tree({
     let next;
     if (
       (key === "ArrowRight" && closed.has(id)) ||
-      (key === "ArrowLeft" && rows[i]?.count && !closed.has(id))
+      (key === "ArrowLeft" && rows[i]?.hasChildren && !closed.has(id))
     )
       return toggle(id);
     if (key === "ArrowLeft")
       next = siblings.find((n) => n.dataset.node === parents.get(id));
     else if (key === "Home") next = siblings[0];
     else if (key === "End") next = siblings.at(-1);
-    else if (key === "ArrowRight" && !rows[i]?.count) return;
+    else if (key === "ArrowRight" && !rows[i]?.hasChildren) return;
     else next = siblings[i + (key === "ArrowUp" ? -1 : 1)];
     next?.querySelector(".node-main")?.focus();
   }
   return (
-    <div className="decision-tree" onKeyDown={onKey}>
+    <div
+      className="decision-tree"
+      data-tree-version={version}
+      onKeyDown={onKey}
+    >
+      {editable && <Organizer {...organizer} />}
       <div className="tree-actions">
         <span>项目目录</span>
-        <button disabled={!!empty} onClick={() => setClosed(new Set())}>
+        {editable && (
+          <>
+            <button className="new-directory" onClick={() => begin("mkdir")}>
+              新建目录
+            </button>
+            <button disabled={!version} onClick={() => begin("undo")}>
+              撤销
+            </button>
+          </>
+        )}
+        <button disabled={!collapsible} onClick={() => setClosed(new Set())}>
           全部展开
         </button>
         <button
-          disabled={!!empty}
+          disabled={!collapsible}
           onClick={() =>
             setClosed(
               new Set(
@@ -123,7 +159,9 @@ export function Tree({
         </button>
       </div>
       <div ref={pane} className="outline scroll" aria-label="项目决策树">
-        {rows.map(({ id, label, kind, count, indent, tail }) => {
+        {rows.map((row) => {
+          const { id, label, kind, count, hasChildren, indent, tail, locked } =
+            row;
           const d = index.get(id),
             folded = closed.has(id),
             context = d && !hits.has(id);
@@ -153,7 +191,7 @@ export function Tree({
                   {branch}
                 </span>
               )}
-              {count > 0 ? (
+              {hasChildren ? (
                 <button
                   className="tree-fold"
                   aria-expanded={!folded}
@@ -204,7 +242,7 @@ export function Tree({
               ) : (
                 <button
                   className="node-main tree-folder"
-                  disabled={!count}
+                  disabled={!hasChildren}
                   onClick={() => toggle(id)}
                   aria-expanded={!folded}
                 >
@@ -218,8 +256,40 @@ export function Tree({
                   >
                     <path strokeLinejoin="round" d="M3 5h7l2 3h9v12H3z" />
                   </svg>
+                  {!isRoot && <code>{id}</code>}
                   <strong>{label}/</strong>
                   <small>{count}</small>
+                </button>
+              )}
+              {locked && (
+                <span
+                  className="node-lock"
+                  title="已手动锁定"
+                  aria-label="已手动锁定"
+                >
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 20 20"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                  >
+                    <rect x="4" y="9" width="12" height="9" rx="2" />
+                    <path d="M6.5 9V6a3.5 3.5 0 0 1 7 0v3M10 12v3" />
+                  </svg>
+                </span>
+              )}
+              {editable && !isRoot && (
+                <button
+                  className="node-menu"
+                  title="调整目录"
+                  aria-label={"调整目录 " + id}
+                  onClick={() =>
+                    begin(kind === "group" ? "rename" : "move", row)
+                  }
+                >
+                  •••
                 </button>
               )}
             </div>
@@ -227,6 +297,19 @@ export function Tree({
         })}
         {empty}
       </div>
+      {editable && edit && (
+        <DirectoryDialog
+          edit={edit}
+          version={version}
+          tree={tree}
+          index={index}
+          apply={async (...args) => {
+            await apply(...args);
+            setClosed(new Set());
+          }}
+          close={() => setEdit(null)}
+        />
+      )}
     </div>
   );
 }

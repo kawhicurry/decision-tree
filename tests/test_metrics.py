@@ -3,7 +3,9 @@ import json
 from argparse import Namespace
 
 import pytest
+from demo import candidate
 
+from dt import extract
 from evaluation.blind import annotate, digest, encode, load, metrics, predict, validate
 
 
@@ -60,7 +62,12 @@ def test_historical_metrics_include_unmatched_edges_and_abstentions():
 
 
 @pytest.fixture
-def sampling(tmp_path):
+def sampling(tmp_path, monkeypatch):
+    def fixed_model(prompt):
+        [event] = json.loads(prompt[len(extract.PROMPT) :])["events"]
+        return [candidate(event, event["quote"], "K1", "human")]
+
+    monkeypatch.setattr(extract, "_codex", fixed_model)
     run = tmp_path / "holdout"
     sessions = tmp_path / "sessions"
     sessions.mkdir()
@@ -90,7 +97,7 @@ def sampling(tmp_path):
         max_bytes=1000,
         max_chars=30,
         seed=42,
-        model=False,
+        model=True,
         exclude=["s1"],
     )
     return args
@@ -202,3 +209,10 @@ def test_legacy_sealed_scores_are_preserved(tmp_path):
     assert result["counts"]["unknown"] == 1 and result["origin_accuracy"] == 1
     assert result["certain_evidence_coverage"] is None
     assert combine([tmp_path]) == result
+
+
+def test_predict_requires_explicit_authorization_before_sampling(sampling):
+    sampling.model = False
+    with pytest.raises(ValueError, match="--model"):
+        predict(sampling)
+    assert not sampling.run.exists()

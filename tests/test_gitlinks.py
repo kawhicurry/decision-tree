@@ -1,3 +1,4 @@
+import os
 import subprocess
 
 import pytest
@@ -10,6 +11,9 @@ OLD = "2026-12-20T00:00:00+00:00"
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_AUTHOR_NAME", "Unrelated")
@@ -116,6 +120,7 @@ def test_commit_needs_explicit_report_and_changed_file(repo):
             "quote": f"已提交 {old[:9]}。已提交 {unrelated}。参考 {current}。",
         }
     )
+    d["commit_refs"] = [old[:9], unrelated]
     gitlinks.enrich(root, [d])
     assert d["commits"] == [
         {"sha": old, "strength": "direct"},
@@ -168,3 +173,60 @@ def test_git_history_ignores_invalid_paths_without_losing_good_matches(repo):
         [],
         [{"sha": original, "strength": "candidate"}],
     ]
+
+
+def test_candidates_use_each_file_observation_time(repo):
+    root, commit = repo
+    a = commit(OLD, {"a": "old A\n"})
+    commit(OLD, {"b": "unrelated old B\n"})
+    commit(WHEN, {"a": "unrelated new A\n"})
+    b = commit(WHEN, {"b": "new B\n"})
+    d = decision(["a", "b"])
+    d["evidence"] = [
+        {"id": "Ea", "role": "tool", "at": OLD, "quote": "patch a", "files": ["a"]},
+        {"id": "Eb", "role": "tool", "at": WHEN, "quote": "patch b", "files": ["b"]},
+    ]
+    gitlinks.enrich(root, [d])
+    assert {link["sha"] for link in d["commits"]} == {a, b}
+
+
+def test_later_approval_does_not_widen_lookup_window(repo):
+    root, commit = repo
+    expected = commit(OLD, {"a": "one\n"})
+    commit(WHEN, {"a": "different work\n"})
+    d = decision(["a"])
+    d["evidence"][0]["at"] = OLD
+    d["evidence"].append(
+        {"id": "E2", "role": "human", "at": WHEN, "quote": "Reviewed", "files": []}
+    )
+    gitlinks.enrich(root, [d])
+    assert d["commits"] == [{"sha": expected, "strength": "candidate"}]
+
+
+def test_direct_hash_must_be_an_exact_cited_token(repo):
+    root, commit = repo
+    sha = commit(OLD, {"a": "one\n"})
+    d = decision(["a"])
+    d["evidence"].append(
+        {
+            "id": "E2",
+            "role": "model",
+            "at": WHEN,
+            "quote": f"identifier {sha[:9]}fff",
+            "files": [],
+        }
+    )
+    d["commit_refs"] = [sha[:9]]
+    gitlinks.enrich(root, [d])
+    assert not d["commits"]
+
+
+def test_reusing_results_drops_stale_automatic_links(repo):
+    root, commit = repo
+    sha = commit(WHEN, {"a": "one\n"})
+    d = decision(["a"])
+    gitlinks.enrich(root, [d])
+    assert d["commits"] == [{"sha": sha, "strength": "candidate"}]
+    d["files"] = []
+    gitlinks.enrich(root, [d])
+    assert not d["commits"]

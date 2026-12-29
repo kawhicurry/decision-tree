@@ -6,6 +6,31 @@ import sys
 from pathlib import Path
 
 
+def candidate(event, text, key, origin, action="choose"):
+    """Build a complete synthetic response row for tests, without interpreting text."""
+    return {
+        "key": key,
+        "title": text,
+        "category": "",
+        "origin": origin,
+        "action": action,
+        "update_id": "",
+        "source": event["id"],
+        "excerpt": text,
+        "proposal": "",
+        "authority": "",
+        "execution": "",
+        "additional_patches": [],
+        "confirmation": "",
+        "rejection": "",
+        "reason": "",
+        "alternatives": [],
+        "relations": [],
+        "sensitive": False,
+        "commit_refs": [],
+    }
+
+
 def rollout(file, project, sid, entries):
     records = [
         {

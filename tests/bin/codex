@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Recorded synthetic responses for CLI integration tests only. No network."""
+
+import json
+import sys
+from pathlib import Path
+
+
+def answer(data):
+    if "events" not in data:
+        edges = [("D002", "D001"), ("D003", "D001"), ("D004", "D001"), ("D006", "D005")]
+        ids = {d["id"] for d in data["decisions"]}
+        return {
+            "operations": [
+                {"op": "move", "id": child, "parent": parent}
+                for child, parent in edges
+                if len(ids) == 6
+                and child in ids
+                and parent in ids
+                and not data["version"]
+            ]
+        }
+    events = data["events"]
+    sid = events[0]["session_id"]
+
+    def row(n, origin="human", **kw):
+        e = events[n]
+        result = {
+            "key": f"K{n}",
+            "title": e["quote"].removesuffix("。"),
+            "category": "demo",
+            "origin": origin,
+            "action": "choose",
+            "update_id": "",
+            "source": e["id"],
+            "excerpt": e["quote"],
+            "proposal": "",
+            "authority": "",
+            "execution": "",
+            "additional_patches": [],
+            "confirmation": "",
+            "rejection": "",
+            "reason": "",
+            "alternatives": [],
+            "relations": [],
+            "sensitive": False,
+            "commit_refs": [],
+        }
+        result.update(kw)
+        return result
+
+    def event(i):
+        return events[i]["id"]
+
+    def link(key, kind="implements"):
+        return [{"type": kind, "target": key}]
+
+    if sid == "demo-notes" and len(events) == 8:
+        out = [
+            row(0, title="支持离线使用"),
+            row(
+                1,
+                "inferred",
+                authority=event(0),
+                reason="离线使用",
+                relations=link("K0", "derived_from"),
+            ),
+            row(
+                2,
+                "delegated",
+                authority=event(0),
+                execution=event(3),
+                relations=link("K0"),
+            ),
+            row(4, "delegated", authority=event(0), relations=link("K0")),
+            row(5),
+            row(6, "autonomous", relations=link("K5")),
+        ]
+    elif sid == "isolated-demo" and len(events) == 2:
+        out = [row(1, proposal=event(0), title="使用暗色主题")]
+    elif sid == "only" and len(events) == 4:
+        out = [
+            row(
+                0,
+                "autonomous",
+                execution=event(1),
+                confirmation=event(2),
+                rejection=event(3),
+            )
+        ]
+    elif sid == "only" and len(events) == 3:
+        out = [row(1, proposal=event(0), title="使用 PostgreSQL", execution=event(2))]
+    elif sid == "only":
+        out = []
+    elif sid == "multi" and events[0]["context_only"]:
+        out = [
+            row(
+                1,
+                "autonomous",
+                update_id="D001",
+                action="implement",
+                additional_patches=[event(2)],
+            )
+        ]
+    elif sid == "multi":
+        out = [
+            row(0, "autonomous", execution=event(1), additional_patches=[event(2)])
+            if len(events) == 3
+            else row(0, "autonomous")
+        ]
+    elif sid == "b":
+        out = [row(0, relations=link("D001", "supersedes"))]
+    elif sid in ("a", "later", "other", "second", "same-id", "isolated-demo", "new"):
+        out = [row(-1, key="K1")]
+    else:
+        out = []
+    return {"decisions": out}
+
+
+if __name__ == "__main__":
+    payload = json.loads(sys.stdin.read().strip().splitlines()[-1])
+    output = Path(sys.argv[sys.argv.index("--output-last-message") + 1])
+    output.write_text(json.dumps(answer(payload)))

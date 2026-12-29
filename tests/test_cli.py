@@ -40,7 +40,7 @@ def cli(tmp_path, monkeypatch):
         assert result.returncode == 0, result.stderr
         return result.stdout if raw else json.loads(result.stdout)
 
-    assert run("import", ".")["changed"] == 6
+    assert run("import", ".", "--wait")["changed"] == 6
     return run, project, logs, sha
 
 
@@ -131,3 +131,58 @@ def test_json_flag_and_safe_export(cli):
     )
     markdown = run("export", "md", raw=True)
     assert "<iframe>" not in markdown and "![image]" not in markdown
+
+
+def test_foreground_edits_share_agent_contract(cli, tmp_path):
+    import jsonschema
+
+    run, *_ = cli
+    old = run("tree", "--compact")
+    assert old["version"] == 1
+    assert old["next_folder"] == "F001"
+    assert all("evidence" not in row for row in old["decisions"])
+    history = run("history")["history"]
+    assert history[0]["actor"] == "agent"
+    ops = [
+        {"op": "mkdir", "id": "F001", "label": "Storage", "parent": "root"},
+        {"op": "move", "id": "D003", "parent": "F001"},
+    ]
+    batch = {"version": 1, "operations": ops}
+    jsonschema.validate(batch, run("schema"))
+    jsonschema.validate({"operations": ops}, run("schema", "--agent"))
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({"operations": [{"op": "undo"}]}, run("schema", "--agent"))
+    path = tmp_path / "batch.json"
+    path.write_text(json.dumps(batch))
+    preview = run("apply", path, "--dry-run")
+    assert preview["changed"] and preview["dry_run"]
+    assert run("tree", "--compact") == old
+    assert run("apply", path)["version"] == 2
+    assert run("tree", "--compact")["tree"] == preview["tree"]
+    assert "版本冲突" in run("apply", path, error=True)["error"]
+    assert run("history")["history"][0]["actor"] == "human"
+    assert run("rename", "F001", "Data")["changed"]
+    assert run("rmdir", "F001", error=True)["error"]
+    assert run("move", "D003", "root")["changed"]
+    assert run("unlock", "D003")["changed"]
+    assert run("rmdir", "F001")["changed"]
+    assert run("undo")["changed"]
+    assert run("mkdir", "UI", "--parent", "D006")["operations"][0]["id"] == "F002"
+    assert run("tree", "--compact")["decisions"] == old["decisions"]
+
+
+def test_model_off_is_capture_only(cli):
+    run, project, logs, _ = cli
+    assert run("model")["engine"] == "codex"
+    assert run("model", "off")["engine"] == "off"
+    rollout(logs / "second.jsonl", project, "second", [("user", "请添加暗色主题。")])
+    result = run("import")
+    assert result["new_events"] == 1 and result["changed"] == 0
+    assert run("organize", "--status")["status"] == "off"
+    assert run("organize", error=True)["error"]
+    assert "暗色主题" in run("import", "--preview")["next_prompt"]
+    assert len(run("organize", "--preview")["decisions"]) == 6
+    assert run("mkdir", "手动")["changed"]
+    assert run("model", "on")["engine"] == "codex"
+    assert run("import", "--wait")["changed"] == 1
+    assert run("organize", "--retry", "--wait")["status"] == "idle"

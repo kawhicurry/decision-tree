@@ -1,5 +1,12 @@
-import React, { useEffect, useState, useMemo, useRef } from "react";
+import React, {
+  useEffect,
+  useState,
+  useMemo,
+  useRef,
+  useCallback,
+} from "react";
 import { createRoot } from "react-dom/client";
+import { useOrganizer } from "./Directory.jsx";
 import { Tree } from "./Tree.jsx";
 import "./style.css";
 
@@ -114,7 +121,14 @@ function Badge({ origin }) {
 async function getData(url, opts) {
   const res = await fetch(url, opts);
   const result = await res.json();
-  if (!res.ok) throw new Error(result.detail || res.statusText);
+  if (!res.ok) {
+    const message = Array.isArray(result.detail)
+      ? result.detail.map((item) => item.msg).join(" · ")
+      : result.detail;
+    throw Object.assign(new Error(message || result.error || res.statusText), {
+      status: res.status,
+    });
+  }
   return result;
 }
 function Review({ d, all, save }) {
@@ -423,7 +437,7 @@ function Inspector({ d, all, jump, find, save, close, at, session }) {
           <h2>{d.title}</h2>
           <div className="meta">
             {name(d.category)} · {name(d.status)} · {name(d.review)}
-            {d.engine && " · " + (d.engine === "rules" ? "本地规则" : "Codex")}
+            {d.engine && " · " + (d.engine === "rules" ? "历史规则" : "Codex")}
           </div>
           <dl>
             {[
@@ -749,6 +763,27 @@ function App() {
   const [reload, setReload] = useState(0);
   const search = useRef();
   const cache = useRef({});
+  const refresh = useCallback(() => setReload((n) => n + 1), []);
+  const [loadedAt, setLoadedAt] = useState("");
+  const organizer = useOrganizer(
+    !snapshot && !filters.at && !loadedAt,
+    getData,
+    refresh,
+  );
+  async function changeTree(operation, version) {
+    try {
+      await getData("/api/tree", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ version, operations: [operation] }),
+      });
+    } catch (err) {
+      if (err.status === 409) refresh();
+      throw err;
+    }
+    if (key) reset();
+    refresh();
+  }
   function reset() {
     setFilters({});
     setQuery("");
@@ -775,6 +810,7 @@ function App() {
   }, []);
   useEffect(() => {
     function shortcut(e) {
+      if (document.querySelector("dialog[open]")) return;
       if ((e.metaKey || e.ctrlKey) && e.key === "k") {
         e.preventDefault();
         search.current?.focus();
@@ -812,6 +848,8 @@ function App() {
         if (b !== d) {
           const index = new Map(b.decisions.map((item) => [item.id, item]));
           if (
+            b.version !== d.version ||
+            b.agent?.revision !== d.agent?.revision ||
             d.decisions.some(
               (item) =>
                 !index.has(item.id) ||
@@ -821,10 +859,13 @@ function App() {
             b = await get(full);
         }
         if (control.signal.aborted) return;
+        const fresh = b !== cache.current.value;
         cache.current = { token, value: b };
-        setData(d);
+        setData({ ...d, version: b.version });
         setAll(b.decisions);
         setTree(b.tree);
+        setLoadedAt(at || "");
+        if (!at && fresh) organizer.sync(b.agent);
         document.title = b.project + " · Decision Tree";
       })
       .catch((e) => {
@@ -923,7 +964,7 @@ function App() {
       )}
     </Empty>
   );
-  const treeKey = [key, reload, items.map((d) => d.id).join(",")].join(":");
+  const treeKey = key;
   return (
     <>
       <header>
@@ -1106,6 +1147,14 @@ function App() {
           ) : page === "graph" ? (
             <Tree
               tree={tree}
+              filtered={!!key || !!query}
+              version={data.version}
+              organizer={organizer}
+              apply={
+                !at && !loadedAt && !snapshot && Number.isInteger(data.version)
+                  ? changeTree
+                  : null
+              }
               empty={empty}
               all={all}
               jump={jump}
@@ -1142,7 +1191,7 @@ function App() {
             jump={jump}
             find={find}
             save={save}
-            at={at}
+            at={at || loadedAt}
             close={() => setSelected(null)}
           />
         )}

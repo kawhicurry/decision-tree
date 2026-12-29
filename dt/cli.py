@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from . import organizer, tree
 from .ingest import ingest
 from .store import ORIGINS, Store, default_root, dumps, stats, walk
 
@@ -23,12 +24,22 @@ def arguments():
         "import": "采集会话并提取决策，--preview 预览模型输入",
         "watch": "持续扫描项目",
         "hook": "处理 Stop 事件，--print-config 输出配置",
-        "model": "查看或切换本项目的模型提取开关",
+        "model": "查看或切换本项目的模型提取和后台整理开关",
         "show": "查看单项决策、证据和修订历史",
         "evidence": "按证据 ID 查看原文上下文",
         "why": "按关键词、提交或 文件:行号 反查决策及其上游",
         "impact": "递归查看下游影响",
         "tree": "按目录树查看整个项目的决策",
+        "mkdir": "创建项目目录",
+        "move": "移动决策或目录",
+        "rename": "重命名目录",
+        "rmdir": "删除空目录",
+        "unlock": "解除人工锁，允许 Agent 整理",
+        "undo": "撤销最近一次目录变更",
+        "apply": "从文件或标准输入原子执行 JSON 目录操作",
+        "history": "查看项目目录操作历史",
+        "schema": "输出目录操作的 JSON Schema",
+        "organize": "通过 Codex 后台整理决策树",
         "list": "按来源、会话、分支和时间筛选",
         "context": "生成文件相关的 Agent 上下文",
         "stats": "查看来源、证据、模块、推翻和复核统计",
@@ -40,6 +51,42 @@ def arguments():
     for cmd, description in help_text.items():
         p = subs.add_parser(cmd, help=description, description=description)
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if cmd in ("mkdir", "move", "rename", "rmdir", "unlock", "apply", "undo"):
+            p.add_argument("--version", type=int, help="只在目录版本一致时提交")
+            p.add_argument(
+                "--dry-run", action="store_true", help="只验证和预览，不写入"
+            )
+        if cmd in ("move", "rename", "rmdir", "unlock"):
+            p.add_argument("id")
+        if cmd in ("mkdir", "rename"):
+            p.add_argument("label")
+        if cmd == "mkdir":
+            p.add_argument("--parent", default="root")
+        if cmd == "move":
+            p.add_argument("parent")
+        if cmd == "schema":
+            p.add_argument(
+                "--agent", action="store_true", help="仅包含后台 Agent 有权使用的操作"
+            )
+        if cmd == "apply":
+            p.add_argument("file", nargs="?", default="-")
+        if cmd in ("import", "watch", "organize"):
+            p.add_argument("--wait", action="store_true", help="等待目录整理任务完成")
+        if cmd == "organize":
+            mode = p.add_mutually_exclusive_group()
+            mode.add_argument(
+                "--preview", action="store_true", help="仅预览发送给整理 Agent 的输入"
+            )
+            mode.add_argument(
+                "--retry", action="store_true", help="按原范围重试失败的目录整理"
+            )
+            mode.add_argument("--status", action="store_true", help="查询后台状态")
+        if cmd == "tree":
+            p.add_argument(
+                "--compact",
+                action="store_true",
+                help="仅显示目录结构和决策摘要，不含证据正文",
+            )
         if cmd == "import":
             p.add_argument("path", nargs="?", type=Path)
             p.add_argument(
@@ -117,6 +164,7 @@ def arguments():
     args = parser.parse_args()
     if not args.command:
         args.command = "tree"
+        args.compact = False
     return args
 
 
@@ -162,6 +210,8 @@ def run(a):
     else:
         root = default_root()
     cmd = a.command
+    if cmd == "schema":
+        return tree.operation_schema(agent=a.agent)
     if cmd == "hook":
         return hook(root, a.print_config)
     s = Store(root)
@@ -172,8 +222,51 @@ def run(a):
         return serve(root, a.port)
     if cmd == "model":
         if a.mode != "status":
-            s.setting("engine", "codex" if a.mode == "on" else "rules")
-        return {"project": str(root), "engine": s.get("engine", "rules")}
+            s.setting("engine", "codex" if a.mode == "on" else "off")
+        return {"project": str(root), "engine": s.engine}
+    if cmd == "organize":
+        if a.status:
+            return organizer.status(s)
+        if a.preview:
+            return organizer.plan_input(s)
+        return organizer.request(s, wait=a.wait, retry=a.retry)
+    if cmd == "history":
+        return {"history": tree.history(s)}
+    if cmd in ("mkdir", "move", "rename", "rmdir", "unlock", "apply", "undo"):
+        version = a.version
+        if cmd == "apply":
+            content = (
+                sys.stdin.read()
+                if a.file == "-"
+                else Path(a.file).expanduser().read_text(encoding="utf-8")
+            )
+            batch = json.loads(content)
+            if isinstance(batch, dict):
+                if set(batch) - {"version", "operations"} or "operations" not in batch:
+                    raise ValueError("批次只接受 version 和 operations")
+                if version is not None and batch.get("version", version) != version:
+                    raise ValueError("批次版本不一致")
+                version = batch.get("version", version)
+                ops = batch["operations"]
+            else:
+                ops = batch
+        else:
+            ops = [
+                {
+                    "op": cmd,
+                    **{
+                        k: v
+                        for k, v in vars(a).items()
+                        if k in ("id", "label", "parent")
+                    },
+                }
+            ]
+        result = tree.apply(s, ops, version=version, dry_run=a.dry_run)
+        layout = result.pop("layout")
+        result["dry_run"] = a.dry_run
+        if a.dry_run:
+            result["tree"] = tree.hierarchy(s.items(links=False), root.name, layout)
+        return result
     if cmd in ("import", "watch") and a.sessions:
         for source in a.sessions:
             if not source.expanduser().exists():
@@ -181,13 +274,13 @@ def run(a):
     if cmd == "import":
         if a.limit is not None and a.limit < 1:
             raise ValueError("批次数量必须大于零")
-        return ingest(s, a.sessions, a.preview, a.limit, a.reextract)
+        return ingest(s, a.sessions, a.preview, a.limit, a.reextract, wait=a.wait)
     if cmd == "watch":
         if not math.isfinite(a.interval) or a.interval <= 0:
             raise ValueError("扫描间隔必须是有限正数")
         while True:
             try:
-                result = ingest(s, a.sessions)
+                result = ingest(s, a.sessions, wait=a.wait)
                 if a.once:
                     return result
                 if result["processed"]:
@@ -213,10 +306,30 @@ def run(a):
     if cmd == "tree":
         from .tree import hierarchy, render
 
-        items = s.query(**params)
-        rows = hierarchy(items, root.name)
+        s.db.execute("begin")
+        info = tree.snapshot(s, params.get("at", ""))
+        # Navigating the project or asking for a compact plan does not need
+        # Git history, review flags, or per-file enrichment.
+        loaded = (
+            None
+            if a.json and not a.compact
+            else s.items(params.get("at", ""), links=False)
+        )
+        items = s.query(**params, loaded=loaded)
+        rows = hierarchy(items, root.name, info["layout"])
         if a.json:
-            return {"project": root.name, "tree": rows, "decisions": items}
+            if a.compact:
+                items = [
+                    {k: d[k] for k in ("id", "title", "origin", "status", "relations")}
+                    for d in items
+                ]
+            return {
+                "project": root.name,
+                "tree": rows,
+                "decisions": items,
+                "version": info["version"],
+                "next_folder": f"F{info['layout']['next_id']:03d}",
+            }
         print(render(rows, items))
         return
     if cmd in ("list", "stats", "export"):
@@ -228,7 +341,13 @@ def run(a):
         if cmd == "export":
             from .server import export
 
-            content = export(items, a.format, a.include_details, root.name)
+            content = export(
+                items,
+                a.format,
+                a.include_details,
+                root.name,
+                tree.snapshot(s, a.at or "")["layout"],
+            )
             if a.output:
                 dest = a.output.expanduser().resolve()
                 if (

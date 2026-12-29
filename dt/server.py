@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from . import organizer, tree
 from .store import Store, dumps, stats
 from .tree import hierarchy
 
@@ -27,6 +28,13 @@ class Review(BaseModel):
     reason: str = ""
     origin: str = ""
     target: str = ""
+
+
+class TreeEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: int
+    operations: list[dict]
+    dry_run: bool = False
 
 
 def serve(root, port=None):
@@ -88,7 +96,10 @@ def app_for(root):
 
     @app.exception_handler(ValueError)
     async def invalid(request, error):
-        return JSONResponse({"detail": str(error)}, 400)
+        return JSONResponse(
+            {"detail": str(error)},
+            409 if isinstance(error, tree.VersionConflict) else 400,
+        )
 
     @app.get("/")
     def index():
@@ -107,13 +118,35 @@ def app_for(root):
     ):
         store = Store(root)
         with closing(store.db):
+            store.db.execute("begin")
+            layout = tree.snapshot(store, at)
             items = store.query(q, origin, session, branch, start, end, at, unconfirmed)
             return {
                 "project": root.name,
                 "decisions": items,
                 "stats": stats(items),
-                "tree": hierarchy(items, root.name),
+                "tree": hierarchy(items, root.name, layout["layout"]),
+                "version": layout["version"],
+                "agent": organizer.status(store),
             }
+
+    @app.post("/api/tree")
+    def edit(change: TreeEdit):
+        store = Store(root)
+        with closing(store.db):
+            return tree.apply(store, **change.model_dump())
+
+    @app.get("/api/agent")
+    def agent():
+        store = Store(root)
+        with closing(store.db):
+            return organizer.status(store)
+
+    @app.post("/api/organize", status_code=202)
+    def organize():
+        store = Store(root)
+        with closing(store.db):
+            return organizer.request(store)
 
     @app.get("/api/evidence")
     def evidence(id: str, at: str = ""):
@@ -136,7 +169,7 @@ def _md(value):
     return re.sub(r"([\\`*_\[\]!|])", r"\\\1", text)
 
 
-def export(items, fmt, include_details=False, project="项目"):
+def export(items, fmt, include_details=False, project="项目", layout=None):
     if fmt == "jsonl":
         return "".join(dumps(d) + "\n" for d in items)
     if fmt == "md":
@@ -161,8 +194,7 @@ def export(items, fmt, include_details=False, project="项目"):
             )
             lines.append("")
         return "\n".join(lines)
-    # The offline share view never embeds source text. Titles from the rules
-    # engine can be literal excerpts too, so details are opt-in.
+    # Decision titles and directory labels can contain private excerpts.
     safe = []
     names = {
         "requirement": "需求",
@@ -222,12 +254,17 @@ def export(items, fmt, include_details=False, project="项目"):
                     item[k] = d[k]
         safe.append(item)
     label = project if include_details else "项目"
+    rows = hierarchy(items, label, layout)
+    if not include_details:
+        for row in rows:
+            if row["kind"] == "group":
+                row["label"] = "目录 " + row["id"]
     data = dumps(
         {
             "project": label,
             "decisions": safe,
             "stats": stats(safe),
-            "tree": hierarchy(items, label),
+            "tree": rows,
         }
     ).replace("<", "\\u003c")
     page = (STATIC / "index.html").read_text()

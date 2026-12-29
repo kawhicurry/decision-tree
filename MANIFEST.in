@@ -3,3 +3,5 @@ include tests/demo.py tests/browser.cjs
 include docs/validation.md docs/workbench.png
 recursive-include web *.css *.jsx
 recursive-include evaluation *.py *.md
+include tests/conftest.py tests/bin/codex
+recursive-include skills *.md

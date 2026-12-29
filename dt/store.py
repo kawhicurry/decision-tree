@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from . import gitlinks
-from .extract import ORIGINS, is_nondecision, repeats_request
+from .extract import ORIGINS
 
 MODELS = set(ORIGINS) - {"human"}
 
@@ -162,6 +162,8 @@ class Store:
         create table if not exists source_events(path text,id text,primary key(path,id));
         create table if not exists progress(path text primary key,session text,size integer,mtime integer);
         create table if not exists processed(id text,engine text,primary key(id,engine));
+        create table if not exists organization_jobs(
+            id integer primary key autoincrement,scope text,status text,error text default '',at text);
         create table if not exists settings(key text primary key,value text);
         create table if not exists decisions(id text primary key,data text);
         create table if not exists revisions(seq integer primary key,id text,at text,data text,change text);
@@ -211,32 +213,12 @@ class Store:
 
     def _clean_legacy(self):
         db = self.db
-        removed = set()
-        items = {
-            key: json.loads(data)
+        # Old titles are historical evidence. Never reclassify them from wording.
+        removed = {
+            key
             for key, data in db.execute("select id,data from decisions")
+            if not recorded(json.loads(data))
         }
-        human = {key: d["title"] for key, d in items.items() if d["origin"] == "human"}
-        for key, d in items.items():
-            # Older rules treated future-tense promises and progress as choices.
-            # A reviewed decision or explicitly adopted suggestion keeps its title.
-            if not recorded(d) or (
-                d.get("engine") == "rules"
-                and not d.get("manual")
-                and not d.get("proposed_at")
-                and not d.get("confirmed_at")
-                and not (d["origin"] == "human" and d.get("proposed_by") == "model")
-                and (
-                    is_nondecision(d["title"])
-                    or d["origin"] in MODELS
-                    and any(
-                        r["type"] == "implements"
-                        and repeats_request(d["title"], human.get(r["target"]))
-                        for r in d["relations"]
-                    )
-                )
-            ):
-                removed.add(key)
         for key in removed:
             db.execute("delete from decisions where id=?", (key,))
             db.execute("delete from revisions where id=?", (key,))
@@ -262,9 +244,34 @@ class Store:
         row = self.db.execute("select value from settings where key=?", (k,)).fetchone()
         return row[0] if row else default
 
+    @property
+    def engine(self):
+        # Respect an explicit opt-out in pre-agent projects.
+        return "codex" if self.get("engine", "codex") == "codex" else "off"
+
+    @property
+    def model_generation(self):
+        return int(self.get("model_generation", "0"))
+
+    @property
+    def revision(self):
+        return self.db.execute("select coalesce(max(seq),0) from revisions").fetchone()[
+            0
+        ]
+
+    def check_model(self, generation):
+        if self.engine != "codex" or self.model_generation != generation:
+            raise RuntimeError("项目已停用模型，本次任务已取消")
+
     def setting(self, k, v):
         with self.db:
             self.db.execute("insert or replace into settings values(?,?)", (k, v))
+            if k == "engine" and v != "codex":
+                self.db.execute("delete from organization_jobs")
+                self.db.execute(
+                    "insert or replace into settings values('model_generation',?)",
+                    (str(self.model_generation + 1),),
+                )
 
     def graph(self, key, down=True):
         a, b = ("dst", "src") if down else ("src", "dst")
@@ -403,11 +410,7 @@ class Store:
                 or len(walk(result, d["id"]) if limit else self.graph(d["id"])) >= 3
             ):
                 flags.append("自主决策影响较大")
-            if re.search(
-                "迁移|依赖|权限|安全|认证|migration|security|permission|dependenc|auth",
-                d["title"] + d["category"],
-                re.IGNORECASE,
-            ):
+            if d.get("sensitive"):
                 flags.append("敏感变更")
             if any(
                 r["type"] == "conflicts_with"

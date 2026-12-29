@@ -45,8 +45,8 @@ def legacy(tmp_path, monkeypatch):
             ("D007", {"status": "proposed", "origin": "unknown"}),
             ("D008", {"origin": "unknown"}),
             ("D009", {"speculative": True}),
-            ("D010", {"title": "我计划使用 Redis"}),
-            ("D011", {"title": "本地测试已完成"}),
+            ("D010", {"title": "旧提案", "status": "proposed"}),
+            ("D011", {"title": "无证据的旧记录", "evidence": []}),
         ]:
             row = dict(old, id=key, **changes)
             db.execute("insert into decisions values (?,?)", (key, dumps(row)))

@@ -1,19 +1,19 @@
 # 会话级盲测
 
-从仓库根目录运行。默认纯本地规则，每个会话独立提取，不加载已入库决策。事先固定项目和抽样范围，排除调试、已知答案及其分叉，用单独目录保存每轮结果。
+从仓库根目录运行。每个会话由 Codex 独立提取，不加载已入库决策。事先固定项目和抽样范围，排除调试、已知答案及其分叉，用单独目录保存每轮结果。
 
 ```sh
-uv run python -m evaluation.blind predict outputs/holdout --project . \
+uv run python -m evaluation.blind predict outputs/holdout --model --project . \
   --root ~/.codex/sessions --root ~/.codex/archived_sessions \
   --count 3 --seed 42 --max-bytes 500000 --max-chars 12000 --exclude 已知会话ID
 ```
 
-可重复指定 `--exclude`、`--root`。上限默认不限，超限排除整场会话，样本至少含一条用户发言。限定大小会偏向短会话。仅在明确允许本项目抽样会话发送给 Codex 时增加 `--model`。该选项直接发送脱敏事件，不预览正文，以保留盲测条件。脱敏可能遗漏业务隐私。
+可重复指定 `--exclude`、`--root`。上限默认不限，超限排除整场会话，样本至少含一条用户发言。限定大小会偏向短会话。预测必须传入 `--model`。这会直接向 Codex 发送抽中会话的脱敏事件。为了保持盲测，发送前不会预览正文。只有获得项目授权后才能执行。评分和汇总可离线运行。脱敏可能遗漏业务隐私。
 
 1. 运行时先记录源码、提示词及 schema 摘要，再随机抽样、封存预测，最后输出 `cases.json`。打印的 SHA-256 摘要建议另存。压缩和摘要用于避免误看和检测改动，不防主动篡改。目录权限 0700，不提交任何原始产物。
 2. 仅阅读 `cases.json`，逐个补全 `gold.json`。只标注已作出且有明确归属的工程选择，每条可独立否决。跳过未采纳的提案、待办计划、单纯的工具操作、只根据代码猜测的选择及归属不清的记录。无决策填 `[]`。关系由下游指向上游，使用计划中的五种类型。
 3. 执行 `uv run python -m evaluation.blind seal-gold outputs/holdout` 固定标注、解封预测。根据选择的语义及证据对齐，不要求归属和关系一致。补全 `alignment.json` 中所有预测的一对一映射，误报填 `null`。
-4. 执行 `uv run python -m evaluation.blind score outputs/holdout`。计分使用原封存预测。调整规则后需另抽未见样本，保留旧成绩。
+4. 执行 `uv run python -m evaluation.blind score outputs/holdout`。计分使用原封存预测。调整提示词或提取代码后需另抽未见样本，保留旧成绩。
 
 每条决策都要引用当前会话中可定位的发言。按拍板时的证据标注，事后认可不改变归属，后来被取代的决定仍属于历史。
 

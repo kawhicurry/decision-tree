@@ -846,3 +846,177 @@ dt {
     overflow: auto;
   }
 }
+.tree-actions {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tree-actions .new-directory {
+  color: var(--accent);
+  font-weight: 600;
+}
+.tree-line .node-menu {
+  height: 28px;
+  justify-content: center;
+  width: 30px;
+  color: #536674;
+  padding: 0;
+  letter-spacing: 1px;
+  flex: none;
+  font-size: 10px;
+}
+.tree-line .node-menu:hover,
+.tree-line .node-menu:focus-visible {
+  background: #dceae9;
+}
+.node-lock {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  width: 18px;
+  flex: none;
+}
+.organizer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  padding: 7px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.organizer button {
+  padding: 5px 9px;
+  color: var(--accent);
+  background: var(--tint);
+  font-weight: 600;
+}
+.agent-label {
+  margin-right: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #445d61;
+}
+.agent-label i {
+  height: 7px;
+  width: 7px;
+}
+.agent-label[data-state="off"] i {
+  background: #99a2aa;
+}
+.agent-label[data-state="error"] i {
+  background: #b94822;
+}
+.agent-label[data-state="running"] i,
+.agent-label[data-state="pending"] i {
+  background: #b6640b;
+}
+.organizer [role="alert"] {
+  width: 100%;
+  overflow-wrap: anywhere;
+  max-height: 5em;
+  overflow: auto;
+}
+.directory-dialog {
+  width: min(445px, 94vw);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 16px 60px #132f422f;
+  padding: 22px;
+  color: inherit;
+  max-height: 90dvh;
+  overflow: auto;
+}
+.directory-dialog::backdrop {
+  background: #112d3f55;
+  backdrop-filter: blur(2px);
+}
+.directory-dialog h2 {
+  margin: 0;
+}
+.directory-dialog form,
+.directory-fields {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.directory-dialog p {
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  max-height: 6em;
+  overflow: auto;
+}
+.directory-dialog label {
+  flex-direction: column;
+  align-items: stretch;
+  font-weight: 550;
+  font-size: 13px;
+}
+.directory-dialog select,
+.directory-dialog input {
+  padding: 10px;
+  font-weight: 400;
+  width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+.directory-dialog footer,
+.directory-choices {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.directory-dialog footer {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+.directory-choices {
+  justify-content: flex-start;
+  gap: 4px;
+  font-size: 13px;
+}
+.directory-choices button {
+  padding: 6px 9px;
+}
+.directory-dialog [role="alert"] {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 630px) {
+  .tree-actions,
+  .organizer {
+    padding: 6px 9px;
+    gap: 4px;
+  }
+  .tree-actions button {
+    padding: 5px 3px;
+  }
+  .tree-line .node-menu {
+    width: 26px;
+  }
+  .tree-line .node-main {
+    min-width: 132px;
+  }
+  .tree-actions span {
+    display: none;
+  }
+  .tree-actions {
+    justify-content: space-between;
+  }
+  .tree-line {
+    height: 40px;
+  }
+  .twigs::before,
+  .twigs::after {
+    height: calc(20px - 0.5em);
+    line-height: calc(20px - 0.5em);
+  }
+}
+
+.directory-dialog p small {
+  display: block;
+  margin-top: 4px;
+}

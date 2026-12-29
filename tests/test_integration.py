@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from http.client import HTTPConnection
 
 import pytest
-from demo import demo, rollout
+from demo import candidate, demo, rollout
 from fastapi.testclient import TestClient
 
 from dt import ingest as pipeline
@@ -148,9 +148,7 @@ def test_scoped_preview_and_retry(db, monkeypatch):
 
     original = pipeline.extract
 
-    def fail(events, existing, use_model):
-        if not use_model:
-            return original(events, existing)
+    def fail(events, existing):
         seen.append(pipeline.preview(events, existing))
         raise RuntimeError("offline")
 
@@ -162,7 +160,10 @@ def test_scoped_preview_and_retry(db, monkeypatch):
     with pytest.raises(RuntimeError):
         ingest(s, scope)
     assert [prompt] == seen and ingest(s, scope, True)["next_prompt"] == prompt
-    s.setting("engine", "rules")
+    s.setting("engine", "off")
+    assert ingest(s, [f])["processed"] == 0
+    s.setting("engine", "codex")
+    monkeypatch.setattr(pipeline, "extract", original)
     assert ingest(s, [f])["changed"] == 1
     assert ingest(s, scope, True)["next_prompt"] == prompt
 
@@ -287,9 +288,7 @@ def test_multi_parent_and_conflict(db, monkeypatch):
     def model(prompt):
         events = json.loads(prompt[len(backend.PROMPT) :])["events"]
         choices = [
-            backend._candidate(
-                e, e["quote"], f"K{i}", "human" if i < 2 else "autonomous"
-            )
+            candidate(e, e["quote"], f"K{i}", "human" if i < 2 else "autonomous")
             for i, e in enumerate(events)
         ]
         choices[2]["relations"] = [
@@ -316,9 +315,9 @@ def test_opt_out_prevents_next_batch(db, monkeypatch):
     rollout(logs / "next.jsonl", s.root, "new", [("user", "请使用另一个主题。")])
     calls = []
 
-    def batch(events, existing, use_model):
+    def batch(events, existing):
         calls.append(events)
-        s.setting("engine", "rules")
+        s.setting("engine", "off")
         return []
 
     s.setting("engine", "codex")
