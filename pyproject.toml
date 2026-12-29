@@ -1,6 +1,6 @@
 [project]
 name = "decision-tree-codex"
-version = "0.2.0"
+version = "0.2.1"
 description = "Trace decisions in local Codex sessions back to conversations and Git history."
 readme = "README.md"
 license = "MIT"

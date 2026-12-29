@@ -265,6 +265,14 @@ class Store:
 
     def setting(self, k, v):
         with self.db:
+            if k == "engine" and v == "codex":
+                self.db.execute("begin immediate")
+                if self.engine == "off" and self.get("sync_enabled") == "1":
+                    # Re-enabling must not share messages from the opt-out interval.
+                    self.db.execute(
+                        "insert or replace into settings values('sync_since',?)",
+                        (now(),),
+                    )
             self.db.execute("insert or replace into settings values(?,?)", (k, v))
             if k == "engine" and v != "codex":
                 self.db.execute("delete from organization_jobs")

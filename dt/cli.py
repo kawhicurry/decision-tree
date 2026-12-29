@@ -1,10 +1,7 @@
 import argparse
 import json
 import math
-import os
-import shlex
 import sqlite3
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -24,6 +21,7 @@ def arguments():
         "import": "采集会话并提取决策，--preview 预览模型输入",
         "watch": "持续扫描项目",
         "hook": "处理 Stop 事件，--print-config 输出配置",
+        "sync": "管理当前项目的 Codex Stop 自动采集",
         "model": "查看或切换本项目的模型提取和后台整理开关",
         "show": "查看单项决策、证据和修订历史",
         "evidence": "按证据 ID 查看原文上下文",
@@ -111,7 +109,24 @@ def arguments():
             p.add_argument("--interval", type=float, default=30)
             p.add_argument("--once", action="store_true")
         if cmd == "hook":
-            p.add_argument("--print-config", action="store_true")
+            mode = p.add_mutually_exclusive_group()
+            mode.add_argument("--print-config", action="store_true")
+            mode.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
+        if cmd == "sync":
+            p.add_argument(
+                "action",
+                choices=["enable", "disable", "status", "retry"],
+                nargs="?",
+                default="status",
+            )
+            p.add_argument(
+                "--delay", type=int, help="最后一次回复结束后合并等待的秒数，默认 30"
+            )
+            p.add_argument(
+                "--check",
+                action="store_true",
+                help="通过 Codex 本地服务检查此项目的 Hook 信任状态",
+            )
         if cmd == "model":
             p.add_argument(
                 "mode", choices=["on", "off", "status"], default="status", nargs="?"
@@ -168,39 +183,6 @@ def arguments():
     return args
 
 
-def hook(root, config):
-    if os.getenv("DT_EXTRACTING"):
-        return
-    base = [sys.executable, "-I", "-m", "dt.cli", "-p", str(root)]
-    if config:
-        return {
-            "hooks": {
-                "Stop": [
-                    {
-                        "hooks": [
-                            {"type": "command", "command": shlex.join(base + ["hook"])}
-                        ]
-                    }
-                ]
-            }
-        }
-    event = json.load(sys.stdin)
-    if (
-        event.get("hook_event_name") != "Stop"
-        or not event.get("cwd")
-        or not Path(event["cwd"]).resolve().is_relative_to(root)
-    ):
-        return
-    subprocess.Popen(
-        base + ["import", "."],
-        cwd=root,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-
-
 def run(a):
     path = getattr(a, "path", None)
     if a.project is not None:
@@ -212,8 +194,14 @@ def run(a):
     cmd = a.command
     if cmd == "schema":
         return tree.operation_schema(agent=a.agent)
-    if cmd == "hook":
-        return hook(root, a.print_config)
+    if cmd in ("hook", "sync"):
+        from . import hooks
+
+        if cmd == "sync":
+            return hooks.manage(Store(root), a.action, delay=a.delay, check=a.check)
+        if a.print_config:
+            return hooks.config(root)
+        return hooks.receive(root, json.load(sys.stdin), managed=a.managed)
     s = Store(root)
     if cmd == "serve":
         from .server import serve

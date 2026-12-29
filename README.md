@@ -66,6 +66,8 @@ dt history --json             # 查看目录变更记录
 ```sh
 mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills/decision-tree"
 cp skills/decision-tree/SKILL.md "${CODEX_HOME:-$HOME/.codex}/skills/decision-tree/"
+mkdir -p "${CODEX_HOME:-$HOME/.codex}/skills/decision-tree-sync"
+cp skills/decision-tree-sync/SKILL.md "${CODEX_HOME:-$HOME/.codex}/skills/decision-tree-sync/"
 ```
 
 也可以在项目中直接执行以下命令。示例按一棵还没有目录的树演示。
@@ -128,13 +130,24 @@ dt model on                   # 重新启用，下次导入处理未完成的批
 
 ## 增量采集
 
+在目标项目中用 [decision-tree-sync Skill](skills/decision-tree-sync/SKILL.md) 输入 `$decision-tree-sync 为这个项目开启自动更新，合并窗口 30 秒`。也可以直接操作命令行。
+
 ```sh
-dt watch --interval 30        # 前台轮询，Ctrl-C 退出
-dt watch --once               # 扫描一轮
-dt hook --print-config        # 生成当前项目专用配置
+dt sync enable --delay 30     # 只给当前项目添加 Stop Hook
+dt hook --print-config        # 核对项目命令
+dt sync status --check --json # 检查 Codex 发现和信任状态
+dt sync status --json         # 本地查看队列、到期时间和最近成功结果
+dt sync retry                 # 重试失败或中断的采集，保留原范围
+dt sync disable               # 移除本工具的项目 Hook 并取消排队任务
 ```
 
-可选择将生成的 Stop 项合并到受信项目的 `.codex/hooks.json`，按 [Codex Hooks 文档](https://developers.openai.com/codex/hooks/) 在 Codex 中检查并信任。配置包含安装环境的绝对路径，移动后需重新生成。工具不会替你修改全局配置或信任设置。Hook 只接受项目内的 Stop 事件，启动后台导入后即退出。失败可用 `dt import .` 补齐并查看报错。每个项目的导入串行运行，按路径、大小和修改时间跳过未变化文件，追加写入的文件会重新解析并按证据 ID 去重。
+- **首次启用**会把项目专用命令合并到本机的 `.codex/hooks.json`，保留其他 Hook。请在受信项目的 Codex 中用 `/hooks` 核对并信任这条 Stop 命令，参见 [Codex Hooks 文档](https://developers.openai.com/codex/hooks/)。工具不会代写信任设置。命令含绝对路径，请勿提交该配置。移动安装位置后重新启用并复核。
+- **生效检查**用 `--check` 查询本地 Codex 服务。核对 `enabled=true`、`model=codex` 和 `hook_trust=trusted`。若返回 `not_loaded`，检查项目目录和信任状态。`unknown` 表示本地检查不可用。新回复结束后可通过 `due_at` 查看排队时间，`last_at` 是最近一次采集尝试结束时间，`last_success` 记录最近成功的会话数、处理事件数及决策变化数，时间均为 UTC。
+- **合并窗口**从项目最后一次 Stop 开始计算，默认 30 秒。窗口内的新回复会重新计时，并合并多个会话 ID。同一会话重复触发会去重。到期后按会话分批提取，有决策变化再交给后台整理项目目录。等待时间另加模型处理耗时。停用只取消排队任务，已开始的采集可能完成。
+- **采集范围**限于触发 Stop 的项目会话和启用后产生的事件。自动采集将脱敏后的新事件和必要上下文发送给 Codex，整理目录时使用项目已有的决策摘要。不会自动补发启用前的会话原文。请只在有权发送内容的项目中开启。没有历史补录需求时无需执行 `dt import`。
+- **恢复**时使用 `dt sync retry` 重试原批次，失败的采集也会在下一次 Stop 时合并重试。目录整理的状态和重试分别用 `dt organize --status` 和 `dt organize --retry`。
+
+需要轮询整个项目日志时可单独使用 `dt watch --interval 30` 或 `dt watch --once`。轮询与手动导入相同，可能处理之前尚未导入的历史记录。已配置 Stop 时无需额外运行轮询。
 
 ## 查询、复核与导出
 
@@ -203,6 +216,7 @@ DT_HOME="$PWD/outputs/demo/db" uv run dt -p outputs/demo/field-notes serve
 | dt/parser.py | 兼容新旧事件、去重、脱敏、定位 |
 | dt/extract.py | Codex 结构化提取、证据校验 |
 | dt/ingest.py | 采集进度、分批、提取与事件历史 |
+| dt/hooks.py、dt/autosync.py | 项目 Stop 配置、合并窗口、失败恢复与运行状态 |
 | dt/tree.py | 目录操作规范、锁定、版本、撤销与渲染 |
 | dt/organizer.py | 项目后台队列、摘要范围与 Agent 整理 |
 | dt/store.py | SQLite、FTS5、图查询、复核、统计 |

@@ -4,7 +4,9 @@ import fcntl
 import hashlib
 import json
 import os
+import time
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 
 from . import organizer, parser
@@ -17,16 +19,80 @@ def defaults():
     return [folder / "sessions", folder / "archived_sessions"]
 
 
-def capture(store, roots):
+def _timestamp(value):
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp if stamp.tzinfo else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _ready(path, project, sid):
+    # Rollouts are appended line by line. An unterminated *valid* last
+    # record is fine, but don't acknowledge a partially flushed Stop.
+    try:
+        # The manual importer accepts a fallback ID derived from the file
+        # stem. A hook needs a positive match against the rollout itself.
+        meta = parser._meta(path, project)
+        if not meta or (meta.get("id") or meta.get("session_id")) != sid:
+            return False
+        with path.open("rb") as stream:
+            stream.seek(-1, os.SEEK_END)
+            if stream.read() == b"\n":
+                return True
+            stream.seek(0)
+            last = b""
+            for line in stream:
+                last = line
+            return isinstance(json.loads(last), dict)
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def _sync_sources(store, ids):
+    # A filename is only a fast path. Validate both project and session
+    # metadata, including for renamed archived logs. Never glob a hook ID.
+    roots = defaults()
+    suffixes = tuple(f"-{sid}.jsonl" for sid in ids)
+    for delay in (0, 0.2, 0.8):
+        if delay:
+            time.sleep(delay)
+        candidates = [
+            p
+            for root in roots
+            for p in root.rglob("*.jsonl")
+            if p.stem in ids or p.name.endswith(suffixes)
+        ]
+        ready = [
+            (p, sid)
+            for p, sid in parser.scan(store.root, candidates)
+            if sid in ids and _ready(p, store.root, sid)
+        ]
+        missing = ids.difference(sid for _, sid in ready)
+        if missing:
+            ready.extend(
+                (p, sid)
+                for p, sid in parser.scan(store.root, roots)
+                if sid in missing and _ready(p, store.root, sid)
+            )
+        if ids == {sid for _, sid in ready}:
+            break
+    return ready
+
+
+def capture(store, roots, *, sources=None, since=None):
     db = store.db
     seen = set()
     added = 0
-    for path, sid in parser.scan(store.root, roots or defaults()):
+    if sources is None:
+        sources = parser.scan(store.root, roots or defaults())
+    for path, sid in sources:
         seen.add(str(path))
         stat = path.stat()
         signature = (stat.st_size, stat.st_mtime_ns)
         if (
-            db.execute(
+            since is None
+            and db.execute(
                 """select size,mtime from progress where path=? and session=?
                and exists(select 1 from source_events where path=progress.path)""",
                 (str(path), sid),
@@ -39,6 +105,12 @@ def capture(store, roots):
             # include obsolete entries in the next preview or model submission.
             db.execute("delete from source_events where path=?", (str(path),))
             for e in parser.parse(path, store.root):
+                if since is not None:
+                    if e["session_id"] != sid:
+                        raise RuntimeError("同步期间会话已替换，请重试")
+                    stamp = _timestamp(e["at"])
+                    if stamp is None or stamp < since:
+                        continue
                 old = db.execute(
                     "select data from evidence where id=?", (e["id"],)
                 ).fetchone()
@@ -67,6 +139,10 @@ def capture(store, roots):
                     "insert or ignore into source_events values(?,?)",
                     (str(path), e["id"]),
                 )
+            # A partial capture must protect the source from export, but
+            # never satisfy the signature check of a later full import.
+            if since is not None:
+                signature = (-1, stat.st_mtime_ns)
             db.execute(
                 "insert or replace into progress values(?,?,?,?)",
                 (str(path), sid, *signature),
@@ -301,23 +377,58 @@ def apply_batch(
             [(e["id"], engine) for e in events if not e.get("context_only")],
         )
         if count:
-            scope = [
-                key
-                for key, data in db.execute("select id,data from decisions order by id")
-                if set(json.loads(data)["evidence"]) <= eligible
-            ]
+            scope = (
+                None
+                if eligible is None
+                else [
+                    key
+                    for key, data in db.execute(
+                        "select id,data from decisions order by id"
+                    )
+                    if set(json.loads(data)["evidence"]) <= eligible
+                ]
+            )
             pending = organizer.queue_in_transaction(store, scope, pending)
     return count, pending
 
 
+def sync_sessions(store, session_ids):
+    """Handle a coalesced Stop batch; only legacy None means project-wide."""
+    if session_ids is None:
+        return ingest(store)
+    if (
+        not isinstance(session_ids, list)
+        or not session_ids
+        or any(not isinstance(sid, str) or not sid.strip() for sid in session_ids)
+    ):
+        raise ValueError("无效的同步会话编号")
+    return ingest(store, sync_ids=set(session_ids))
+
+
 def ingest(
-    store, roots=None, preview_only=False, limit=None, replay=False, *, wait=False
+    store,
+    roots=None,
+    preview_only=False,
+    limit=None,
+    replay=False,
+    *,
+    wait=False,
+    sync_ids=None,
 ):
     with (store.folder / "import.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         generation = store.model_generation
         engine = "codex" if preview_only else store.engine
-        paths, added = capture(store, roots)
+        if sync_ids is None:
+            paths, added = capture(store, roots)
+        else:
+            store.check_model(generation)
+            since = _timestamp(store.get("sync_since"))
+            if since is None:
+                raise RuntimeError("项目未设置有效的自动同步起始时间")
+            sources = _sync_sources(store, sync_ids)
+            store.check_model(generation)
+            paths, added = capture(store, roots, sources=sources, since=since)
         if engine == "off":
             return {
                 "engine": "off",
@@ -374,7 +485,9 @@ def ingest(
                     prior,
                     engine,
                     generation,
-                    eligible=eligible,
+                    # Only the directory organizer receives project-wide
+                    # summaries. Extraction stays bound to captured evidence.
+                    eligible=eligible if sync_ids is None else None,
                     replay=replay,
                     pending=pending,
                 )
@@ -387,6 +500,9 @@ def ingest(
                 and store.model_generation == generation
             ) and (not roots or updated):
                 organizer.start(store, wait=wait)
+        if sync_ids is not None and sync_ids.difference(sid for _, sid in sources):
+            # Completed sessions are checkpointed and won't be resubmitted.
+            raise RuntimeError("部分同步会话未找到或写入未完成，请重试")
         return {
             "engine": engine,
             "sessions": sessions,
