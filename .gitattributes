@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.png binary
+dt/static/app.js linguist-generated=true
+dt/static/app.css linguist-generated=true

@@ -1,0 +1,25 @@
+[project]
+name = "decision-tree-codex"
+version = "0.1.0"
+description = "Trace decisions in local Codex sessions back to conversations and Git history."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
+requires-python = ">=3.11"
+dependencies = ["fastapi>=0.110", "pydantic>=2", "uvicorn", "jsonschema"]
+[project.urls]
+Repository = "https://github.com/kawhicurry/decision-tree"
+[project.scripts]
+dt = "dt.cli:main"
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+[tool.setuptools]
+packages = ["dt"]
+[tool.setuptools.package-data]
+dt = ["static/*"]
+[dependency-groups]
+dev = ["pytest", "httpx2", "ruff"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
